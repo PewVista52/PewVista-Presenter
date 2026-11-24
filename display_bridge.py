@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 import threading
 
-from app_paths import get_app_base_path, get_app_data_path
+from app_paths import get_app_data_path
 from music_licensing import normalize_license_provider
 
 

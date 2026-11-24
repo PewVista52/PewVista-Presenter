@@ -1,13 +1,15 @@
-"""Build the local secondary-screen preview and forward live content to OBS.
+"""Build the local secondary-screen preview and forward live content to the output.
 
-This module owns preview animations, fitted text overlays, and the handoff to
-the separate OBS-backed output process; it does not implement OBS itself.
+This module owns preview animations, fitted text overlays, and the handoff to the
+secondary-screen output backend (built-in window or OBS); it does not implement
+either backend itself.
 """
 
 from __future__ import annotations
 
 import ctypes
 import functools
+import json
 import queue
 import sys
 import threading
@@ -16,8 +18,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
+from app_paths import get_app_data_path
 from obs_secondary_display import create_obs_secondary_mirror_window
-from overlay_layout import SECONDARY_LAYOUT_SIZE_BOOST, build_sized_text_fields, choose_text_colors, fit_overlay_layout, fit_sectioned_overlay_layout, get_display_key_size, get_display_outline_width, get_effective_stroke_width, get_pil_font, is_display_key_hidden, normalize_font_value, render_bible_columns_frame, render_overlay_image, render_sectioned_overlay_image, render_text_fields_overlay, scale_overlay_font_value
+from overlay_layout import SECONDARY_LAYOUT_SIZE_BOOST, build_sized_text_fields, choose_text_colors, fit_overlay_layout, fit_sectioned_overlay_layout, get_display_key_size, get_display_outline_width, get_effective_stroke_width, is_display_key_hidden, render_bible_columns_frame, render_overlay_image, render_sectioned_overlay_image, render_text_fields_overlay, scale_overlay_font_value
 from music_licensing import format_music_license_attribution, normalize_license_provider
 from overlay_layout import render_scrolling_preview
 from perf_logging import log_error, log_exception, log_timing
@@ -46,26 +49,48 @@ SCROLL_SPEED_MIN = 1
 SCROLL_SPEED_MAX = 20
 PREVIEW_MAX_TEXT_HEIGHT_RATIO = 0.08
 PREVIEW_MAX_TEXT_MULTIPLIER = 2
-SECTION_PREVIEW_MAX_WIDTH = 300
-SECTION_PREVIEW_MAX_HEIGHT = 160
 WELCOME_LAYOUT_SIZE_BOOST = 1.15
 PREVIEW_SCROLL_FRAME_MS = 40
 LIVE_SONG_METADATA_MS = 3000
 MIRROR_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".mpg", ".mpeg"}
 
+SECONDARY_SETTINGS_FILE_NAME = "obs_secondary_settings.json"
+SECONDARY_BACKEND_OBS = "obs"
+# The built-in (OBS-free) secondary window is disabled for now; OBS is the only output.
 
-def fit_section_preview_size(preview_width: int, preview_height: int) -> tuple[int, int]:
-    """Clamp requested preview dimensions to the shared mirror-panel limits.
 
-    What: Converts dimensions to integers and applies minimum/maximum width and height.
-    Why included: The preview needs stable layout bounds even when monitor aspect ratios
-    or window geometry produce very small/large requested sizes.
-    Where used: MirrorDisplayController preview sizing.
-    Returns: Bounded width and height; this helper does not distort an image itself.
+def get_secondary_output_backend(app_base_path: Path) -> str:
+    """What: Return the secondary-screen backend, which is always OBS.
+
+    Why included: The built-in window is turned off for now, so the saved choice is ignored.
+    Where used: main.py display config and MirrorDisplayController backend selection.
+    Returns: "obs".
     """
-    bounded_width = max(180, min(SECTION_PREVIEW_MAX_WIDTH, int(preview_width)))
-    bounded_height = max(100, min(SECTION_PREVIEW_MAX_HEIGHT, int(preview_height)))
-    return bounded_width, bounded_height
+    return SECONDARY_BACKEND_OBS
+
+
+def save_secondary_output_backend(app_base_path: Path, backend: str) -> None:
+    """What: Persist the secondary-screen backend (always OBS) without touching OBS settings.
+
+    Why included: obs_secondary_settings.json also stores the OBS websocket password;
+    the backend key merges into it so no new settings file is needed.
+    Where used: switch_output_backend and startup config.
+    Returns: None; failures are ignored so switching never breaks the UI.
+    """
+    settings_path = get_app_data_path(app_base_path) / SECONDARY_SETTINGS_FILE_NAME
+    try:
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["output_backend"] = SECONDARY_BACKEND_OBS
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError as error:
+        log_exception("mirror.save_output_backend", error)
+
 
 
 def normalize_font_value(font_value: object) -> tuple[str, int, str] | None:
@@ -1424,7 +1449,6 @@ class MirrorDisplayController:
             )
             return
         preview_scroll_offset = int(self.preview_scroll_offset or 0)
-        preview_scroll_cycle_height = int(self.preview_scroll_cycle_height or 0)
         background_path = str(self.background_path or self._default_background_path())
         scroll_enabled = bool(self.scroll_enabled)
         source_value = str(self.source or "")
@@ -1555,16 +1579,16 @@ class MirrorDisplayController:
         threading.Thread(target=drain_preview_requests, name="MirrorPreviewRender", daemon=True).start()
 
     def ensure_secondary_controller(self, show_error: bool = True) -> dict[str, object] | None:
-        """What: Lazily create the OBS-backed secondary controller and cache its callbacks.
+        """What: Lazily create the OBS secondary controller.
 
-        Why included: OBS startup should occur only when output is first needed.
+        Why included: OBS is the only secondary output backend while the built-in window is disabled.
         Where used: Secondary toggle and push operations.
         Returns: Controller callback mapping, or None when creation fails.
         """
-        if isinstance(self.secondary_controller, dict):
+        if self.secondary_controller is not None and isinstance(self.secondary_controller, dict):
             return self.secondary_controller
         try:
-            controller = create_obs_secondary_mirror_window(
+            shared_kwargs = dict(
                 app_base_path=self.get_app_base_path(),
                 initial_window_mode="projector",
                 default_background_path=self._default_background_path(),
@@ -1576,6 +1600,7 @@ class MirrorDisplayController:
                 build_hot_background_paths=self.build_hot_background_paths,
                 preload_backgrounds=lambda _background_paths: None,
             )
+            controller = create_obs_secondary_mirror_window(**shared_kwargs)
         except Exception as error:
             if show_error:
                 messagebox.showerror("Secondary Screen", str(error), parent=self.root)
@@ -1861,6 +1886,17 @@ class MirrorDisplayController:
         Returns: None; schedules a secondary-controller update.
         """
         self.request_push_to_secondary()
+
+    def switch_output_backend(self, backend: str) -> None:
+        """What: Ensure the secondary output backend is OBS.
+
+        Why included: OBS is the only output; any other value is ignored.
+        Where used: Settings dialog and startup config.
+        Returns: None.
+        """
+        if backend != SECONDARY_BACKEND_OBS:
+            return
+        save_secondary_output_backend(self.get_app_base_path(), SECONDARY_BACKEND_OBS)
 
     def close(self) -> None:
         """What: Cancel preview timers and close the OBS-backed controller if it exists.

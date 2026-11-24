@@ -66,6 +66,11 @@ CONTENTS
 - Previous and Next step through the slides (verses, blocks, or pages) of
   the selected item. Use these during the service.
 - Refresh reloads the queue if another tab changed it.
+- Display sub-display (box beside the details): shows the active song's
+  selected verse with chords, the active item's title, and a "Next:" line
+  with the next item's title and key. It appears only while "Activate
+  Secondary Screen" is ticked, and hides when that box is cleared. It is
+  shown on this panel only; the secondary screen output is unchanged.
 
 5. WELCOME TAB
 - Welcome Notes: write, save, and reuse welcome messages. Use New, Save,
@@ -93,6 +98,13 @@ CONTENTS
     Intro, Outro, Tag, or Ending. The Display queue then shows names such
     as "Verse 1", "Chorus", and "Bridge". Use Add Verse to add parts and
     Remove to delete one.
+- Insert Keys: opens a window with one box per word of the selected
+  verse. Type a chord above a word (for example "G" or "Am7") and Save.
+  Chords are stored with the song and do not change the lyrics on screen.
+  Editing the lyrics later may move chords, so check them after changes.
+- Chord panel (black box under the Library preview): shows the selected
+  verse with chords in yellow above their words and lyrics in white. The
+  text uses the same font as the secondary screen and is sized to fit.
 - New Song starts an empty song, Save stores it, Clear empties the
   editor, and Delete removes the song from the library.
 - Show Live puts the selected song straight on the live screen and
@@ -144,17 +156,26 @@ CONTENTS
 
 11. THE LIVE (SECONDARY) SCREEN
 - Turn the live screen on with the switch in the Secondary Screen panel.
-- PewVista shows the live screen through its own copy of OBS Studio.
-  Setup prepares OBS; on PCs without OBS an internet connection is needed
-  during Setup or the first time the live screen starts.
-- PewVista starts OBS quietly when it opens, so the first item appears
-  quickly. OBS appears in the system tray, not as a window.
+- By default, PewVista shows the live screen through its own built-in
+  window on the projector monitor (Output backend: "Built-in screen (fast,
+  recommended)"). The built-in screen starts instantly, uses very little
+  memory, needs no extra downloads, and works on older PCs.
+- On a second monitor the built-in screen fills that monitor. If the live
+  screen is set to the main (primary) monitor, it appears as a normal window
+  about half the monitor's width and cannot be resized, so the main PewVista
+  window stays visible.
+- The backend selector in the Secondary Screen panel (and Settings >
+  Secondary Screen > Output backend) can switch the live screen to "OBS
+  Studio (advanced / streaming)" at any time without restarting. OBS is only
+  needed if you want OBS's own recording or streaming features. On PCs
+  without OBS, an internet connection is needed the first time the OBS mode
+  starts so PewVista can download it (about 185 MB).
 - Keep the projector connected before turning the live screen on. If a
   screen is plugged in, unplugged, or rearranged while PewVista is open,
   the live screen moves to the new screen by itself within a few seconds
   (Windows must be set to Extend, not Duplicate).
 - Settings > Secondary Screen sets the font, outline size, text color,
-  and key size for the live screen.
+  key size, and output backend for the live screen.
 - Without a license, the live screen shows a red NOT LICENSED marking
   (see section 19).
 
@@ -192,7 +213,8 @@ CONTENTS
   - Main Screen: the theme and the operator window's font family, style,
     and size.
   - Secondary Screen: the live screen's font, outline size, text color,
-    and key size. Choose None to hide the song key on the live screen.
+    key size, and output backend. Choose None to hide the song key on the
+    live screen. Output backend selects the built-in screen or OBS Studio.
 
 17. YOUR DATA: BACKUPS, EXPORT, AND IMPORT
 - All songs, services, members, and settings are stored on this computer
@@ -284,8 +306,10 @@ CONTENTS
 - Live screen does not appear: check the projector cable and that
   Windows is set to Extend, then turn the live screen off and on again,
   or restart PewVista.
-- "OBS Studio is not on this PC yet": connect to the internet and start
-  the live screen again; PewVista downloads OBS (about 185 MB).
+- "OBS Studio is not on this PC yet" (only when the OBS output backend is
+  selected): connect to the internet and start the live screen again;
+  PewVista downloads OBS (about 185 MB). Or switch the Output backend to
+  "Built-in screen (fast, recommended)", which needs no download.
 - An update fails: the previous version is restored automatically and
   your data is untouched. Close PewVista, wait a minute, and try again.
 - Red NOT LICENSED marking: see section 19.

@@ -32,7 +32,7 @@ class LoopingVideoReaderTests(unittest.TestCase):
         Why included: Tests need a real decoder without shipping media fixtures.
         Where used: Each test below. Returns: Path to the generated MP4.
         """
-        frames = [np.full((32, 32, 3), 20 + index * 18, dtype=np.uint8) for index in range(frame_count)]
+        frames = [np.full((32, 32, 3), (20 + index * 18) % 256, dtype=np.uint8) for index in range(frame_count)]
         clip = directory / "loop.mp4"
         imageio.mimwrite(clip, frames, fps=fps, macro_block_size=1)
         return clip

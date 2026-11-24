@@ -31,7 +31,7 @@ from tab_bible import build_bible_reader_tab
 from tab_display import build_display_tab
 from tab_library import build_library_tab
 from members import open_members_popup
-from mirror import DEFAULT_BACKGROUND_PATH, MirrorDisplayController
+from mirror import DEFAULT_BACKGROUND_PATH, MirrorDisplayController, get_secondary_output_backend
 from obs_secondary_display import OBS_INSTALLER_RELATIVE_PATH, OBS_PORTABLE_DIR_RELATIVE_PATH, OBS_PORTABLE_ZIP_RELATIVE_PATH
 from overlay_layout import set_display_font, set_display_key_size, set_display_outline_width, set_display_text_color
 from perf_logging import log_error, log_exception, log_timing
@@ -1355,9 +1355,9 @@ def _enumerate_preferred_display_bounds() -> dict[str, int]:
         return {"x": 0, "y": 0, "width": 1920, "height": 1080}
     for monitor in monitors:
         if not monitor["is_primary"]:
-            return {"x": int(monitor["x"]), "y": int(monitor["y"]), "width": int(monitor["width"]), "height": int(monitor["height"])}
+            return {"x": int(monitor["x"]), "y": int(monitor["y"]), "width": int(monitor["width"]), "height": int(monitor["height"]), "is_primary": False}
     primary = monitors[0]
-    return {"x": int(primary["x"]), "y": int(primary["y"]), "width": int(primary["width"]), "height": int(primary["height"])}
+    return {"x": int(primary["x"]), "y": int(primary["y"]), "width": int(primary["width"]), "height": int(primary["height"]), "is_primary": True}
 
 
 def get_preview_size_for_bounds(display_bounds: dict[str, int]) -> tuple[int, int]:
@@ -3280,6 +3280,7 @@ def build_ui() -> tk.Tk:
         """
         return {
             "window_mode": "projector",
+            "output_backend": get_secondary_output_backend(get_app_base_path()),
             "display_bounds": dict(refresh_secondary_display_bounds()),
         }
 
@@ -3410,9 +3411,11 @@ def build_ui() -> tk.Tk:
             "handle_queue_items_changed": sync_secondary_hot_backgrounds,
             "start_background_task": start_background_task,
             "get_display_bounds": get_preferred_display_bounds,
+            "get_preview_size": lambda: get_preview_size_for_bounds(get_preferred_display_bounds()),
             "display_font_family": selected_display_font_family,
             "display_font_style": selected_display_font_style,
             "get_music_licenses": get_music_licenses,
+            "mirror_controller": mirror_controller,
         },
     )
     display_state_holder["display_state"] = tabs_content.get("display_state")

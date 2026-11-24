@@ -405,17 +405,6 @@ def build_bible_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
                 fields["source_verified"] = value in {"yes", "true", "verified"}
         return fields
 
-    def is_license_verified(license_path: Path | None) -> bool:
-        """What: Check whether a matching license-note file exists.
-
-        Why included: The UI treats a present note as the current verification artifact.
-        Where used: License-status indicators and file-list verification state.
-        Returns: True when the path exists; False for missing paths/files.
-        """
-        if license_path is None or not license_path.exists():
-            return False
-        return True
-
     def get_license_status(license_path: Path | None) -> tuple[str, str]:
         """What: Return the license-note presence code and user-facing status text.
 

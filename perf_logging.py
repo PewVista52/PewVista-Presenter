@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 import threading
-import time
 import traceback as traceback_module
 
-from app_paths import get_app_base_path, get_app_data_path
+from app_paths import get_app_data_path
 
 
 TIMING_LOG_RELATIVE_PATH = Path("Data") / "ui_timing.log"
@@ -139,22 +137,3 @@ def log_exception(label: str, error: BaseException, *, details: str | None = Non
         f"{traceback_text}\n"
     )
     _append_log_line(_get_error_log_path(), _ERROR_LOG_LOCK, log_line)
-
-
-@contextmanager
-def timed_block(label: str, *, threshold_ms: float = 25.0, details: str | None = None):
-    """Measure a code block and report its duration when it is slow.
-
-    What: Captures a perf_counter timestamp around the yielded context and sends the
-    elapsed milliseconds to log_timing(), including when the block raises.
-    Why included: Callers can instrument multi-statement operations without manually
-    duplicating timer and finally-block logic.
-    Where used: Optional context-manager instrumentation for application operations.
-    Returns: A context manager; the block's own result or exception passes through.
-    """
-    start_time = time.perf_counter()
-    try:
-        yield
-    finally:
-        duration_ms = (time.perf_counter() - start_time) * 1000.0
-        log_timing(label, duration_ms, threshold_ms=threshold_ms, details=details)

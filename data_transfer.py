@@ -150,17 +150,6 @@ def _run_daily_backup(root: Path) -> tuple[str, ...]:
     return tuple(issues)
 
 
-def available_databases(data_directory: Path | None = None) -> tuple[str, ...]:
-    """What: List supported app databases present in a data directory.
-
-    Why included: Export choices should only offer files that can be snapshotted.
-    Where used: Data menu database-export selection.
-    Returns: Database keys in application-defined display order.
-    """
-    root = Path(data_directory) if data_directory is not None else get_app_data_path()
-    return tuple(key for key, (filename, _, _) in DATABASES.items() if (root / filename).is_file())
-
-
 def _normalize_selection(selected: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     """What: Validate and deduplicate selected database keys.
 
@@ -266,7 +255,7 @@ def _canonical_value(column: str, value: object) -> object:
     """
     if value is None:
         return None
-    if column in {"verses_json", "verse_types_json", "font_settings_json", "welcome_settings", "display_tab_items",
+    if column in {"verses_json", "verse_types_json", "verse_chords_json", "font_settings_json", "welcome_settings", "display_tab_items",
                   "presentation_settings", "display_settings", "settings_json"}:
         try:
             return json.dumps(json.loads(str(value)), ensure_ascii=False, sort_keys=True, separators=(",", ":"))

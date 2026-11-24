@@ -514,7 +514,6 @@ def test_mirror_video_frames_advance_loop_and_release_reader():
     Returns: None; asserts frame indices, output pixels, timer cancellation, and cleanup.
     """
     import numpy as np
-    import mirror
     from PIL import Image
 
     root = tk.Tk()

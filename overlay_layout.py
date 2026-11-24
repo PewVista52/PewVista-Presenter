@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import queue
+import re
 import threading
 from dataclasses import dataclass
 from io import BytesIO
@@ -240,17 +241,6 @@ def get_corner_detail_size(key_size: int, width: int, height: int) -> int:
     key_size = max(2, int(key_size))
     return max(1, min(key_size - 1, max(round(scale), key_size - round(2 * scale))))
 
-
-def clear_background_luminance_cache() -> None:
-    """Clear cached background-brightness samples after external media changes.
-
-    What: Empties the luminance cache while holding its lock.
-    Why included: Replaced media may retain a path and size yet need fresh color analysis.
-    Where used: Background replacement and cache invalidation workflows.
-    Returns: None; subsequent color selection re-samples the background.
-    """
-    with _BACKGROUND_LUMINANCE_LOCK:
-        _BACKGROUND_LUMINANCE_CACHE.clear()
 
 
 def start_async_preview_render(
@@ -851,6 +841,178 @@ def fit_sectioned_overlay_layout(
     )
 
 
+CHORD_FONT_SCALE = 0.6
+CHORD_ROW_GAP_RATIO = 0.35
+CHORD_FIT_MARGIN_RATIO = 0.96
+SUB_DISPLAY_MAX_TEXT_HEIGHT_RATIO = 0.08
+SUB_DISPLAY_MAX_TEXT_MULTIPLIER = 2
+SUB_DISPLAY_STROKE_WIDTH = 1
+
+
+def fit_chord_overlay_layout(
+    word_lines: list[list[tuple[str, str]]],
+    font_value: object,
+    width: int,
+    height: int,
+    *,
+    stroke_width: int = DEFAULT_STROKE_WIDTH,
+    min_fit_ratio: float = 0.3,
+    **fit_kwargs,
+):
+    """Fit a chord verse so lyric rows and chord rows together stay inside the canvas.
+
+    What: Runs fit_overlay_layout, renders the chord layer, and if its ink extends past the
+    top or bottom edge, refits with a smaller text height until it fits.
+    Why included: fit_overlay_layout measures lyric text only, so chord rows can overflow.
+    Where used: render_sub_display_image(), shared by the Library and Display sub-displays.
+    Returns: Tuple of (OverlayLayout, transparent RGBA chord layer or None).
+    """
+    verse_text = "\n".join(" ".join(word for word, _chord in line) for line in word_lines)
+    canvas_height = max(1, int(height))
+    tall_height = canvas_height * 3
+    fit_height = canvas_height
+    while True:
+        layout = fit_overlay_layout(verse_text, font_value, width, fit_height, stroke_width=stroke_width, **fit_kwargs)
+        tall_layer = render_chord_lyric_overlay(width, tall_height, layout, word_lines, stroke_width=stroke_width)
+        if tall_layer is None:
+            return layout, None
+        ink_box = tall_layer.split()[3].getbbox()
+        block_height = 0 if ink_box is None else ink_box[3] - ink_box[1]
+        fits = block_height <= canvas_height * CHORD_FIT_MARGIN_RATIO
+        if fits or fit_height <= canvas_height * min_fit_ratio:
+            chord_layer = tall_layer.crop((0, canvas_height, int(width), canvas_height * 2))
+            return layout, chord_layer
+        fit_height = int(fit_height * 0.95)
+
+
+def render_sub_display_image(
+    word_lines: list[list[tuple[str, str]]],
+    font_value: object,
+    display_size: tuple[int, int],
+    canvas_size: tuple[int, int],
+):
+    """Render a chord verse as the black sub-display image used by Library and Display tabs.
+
+    What: Fits the verse to the main display's resolution with the shared chord fit, composites it
+    on black, and resizes it to the sub-display label size.
+    Why included: The Library and Display sub-displays must show identical frames, text sizes and chord placement.
+    Where used: Library refresh_sub_display() and Display tab sub-display.
+    Returns: Pillow RGB image at canvas_size, or None when Pillow is unavailable or there are no lines.
+    """
+    if Image is None or not word_lines:
+        return None
+    render_width = max(1, int(display_size[0]))
+    render_height = max(1, int(display_size[1]))
+    canvas_width = max(1, int(canvas_size[0]))
+    canvas_height = max(1, int(canvas_size[1]))
+    _layout, chord_layer = fit_chord_overlay_layout(
+        word_lines,
+        scale_overlay_font_value(normalize_font_value(font_value), render_width, render_height),
+        render_width,
+        render_height,
+        scroll_enabled=False,
+        stroke_width=SUB_DISPLAY_STROKE_WIDTH,
+        padding=18,
+        max_text_height_ratio=SUB_DISPLAY_MAX_TEXT_HEIGHT_RATIO,
+        max_text_multiplier=SUB_DISPLAY_MAX_TEXT_MULTIPLIER,
+        min_text_size=12,
+        line_spacing_ratio=0.28,
+        size_boost=SECONDARY_LAYOUT_SIZE_BOOST,
+    )
+    full_image = Image.new("RGBA", (render_width, render_height), "#000000")
+    if chord_layer is not None:
+        full_image.alpha_composite(chord_layer)
+    return full_image.convert("RGB").resize((canvas_width, canvas_height), Image.LANCZOS)
+
+
+def render_chord_lyric_overlay(
+    width: int,
+    height: int,
+    layout: OverlayLayout,
+    word_lines: list[list[tuple[str, str]]],
+    *,
+    stroke_width: int = DEFAULT_STROKE_WIDTH,
+    chord_color: str = "#FFD966",
+):
+    """Rasterize a fitted verse with each chord drawn in a row directly above its word.
+
+    What: Draws every lyric line centered on the canvas, then positions each chord from the
+    measured start of its word in the same line, so chords and lyrics share one geometry.
+    Why included: The Library sub-display must lay out words and chords with the same rule
+    as the fitted lyric text, so chords never overlap lyrics.
+    Where used: Library sub-display rendering.
+    Returns: Transparent Pillow RGBA image, or None when Pillow drawing is unavailable.
+    """
+    if Image is None or ImageDraw is None:
+        return None
+    canvas_width = max(1, int(width))
+    canvas_height = max(1, int(height))
+    overlay_image = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
+    lyric_font = get_pil_font(layout.font_value)
+    if lyric_font is None or not str(layout.text or "").strip():
+        return overlay_image
+    draw = ImageDraw.Draw(overlay_image)
+    lyric_stroke = get_effective_stroke_width(layout.font_value[1], stroke_width)
+    chord_font_value = (layout.font_value[0], max(8, round(layout.font_value[1] * CHORD_FONT_SCALE)), layout.font_value[2])
+    chord_font = get_pil_font(chord_font_value)
+    chord_stroke = get_effective_stroke_width(chord_font_value[1], stroke_width)
+
+    lyric_lines = str(layout.text).split("\n")
+    line_ink = draw.textbbox((0, 0), "Ahlgy", font=lyric_font, anchor="la")
+    line_height = line_ink[3] - line_ink[1]
+    lyric_ink_top = line_ink[1]
+    chord_ink_top = chord_ink_bottom = 0
+    chord_gap = 0
+    chord_row_height = 0
+    if chord_font is not None:
+        chord_ink = draw.textbbox((0, 0), "Ag", font=chord_font, anchor="la")
+        chord_ink_top, chord_ink_bottom = chord_ink[1], chord_ink[3]
+        chord_gap = max(1, round(chord_font_value[1] * CHORD_ROW_GAP_RATIO))
+        chord_row_height = (chord_ink_bottom - chord_ink_top) + chord_gap
+
+    line_pitch = line_height + layout.line_spacing + chord_row_height
+    block_height = line_pitch * (len(lyric_lines) - 1) + line_height
+    block_top = canvas_height / 2.0 - block_height / 2.0
+
+    flat_pairs = [pair for line in word_lines for pair in line]
+    word_index = 0
+    center_x = canvas_width / 2.0
+    for line_index, lyric_line in enumerate(lyric_lines):
+        line_top = block_top + line_index * line_pitch
+        line_width = draw.textlength(lyric_line, font=lyric_font)
+        line_left = center_x - line_width / 2.0
+        draw.text(
+            (line_left, line_top),
+            lyric_line,
+            font=lyric_font,
+            fill=layout.fill_color,
+            stroke_width=lyric_stroke,
+            stroke_fill=layout.stroke_color,
+            anchor="la",
+        )
+        if chord_font is None:
+            continue
+        for match in re.finditer(r"\S+", lyric_line):
+            if word_index >= len(flat_pairs):
+                break
+            chord = flat_pairs[word_index][1]
+            word_index += 1
+            if not chord:
+                continue
+            word_x = line_left + draw.textlength(lyric_line[:match.start()], font=lyric_font)
+            chord_top = line_top + lyric_ink_top - chord_gap - chord_ink_bottom
+            draw.text(
+                (word_x, chord_top),
+                chord,
+                font=chord_font,
+                fill=chord_color,
+                stroke_width=chord_stroke,
+                stroke_fill=layout.stroke_color,
+                anchor="la",
+            )
+    return overlay_image
+
+
 def fit_overlay_layout(
     text: str,
     font_value: object,
@@ -917,7 +1079,6 @@ def fit_overlay_layout(
     )
     fallback_text = str(text).strip()
     fallback_size = requested_size
-    fallback_spacing = get_line_spacing(requested_size, line_spacing_ratio)
     for candidate_size in range(max_size, min_text_size - 1, -2):
         candidate_stroke_width = get_effective_stroke_width(candidate_size, stroke_width)
         candidate_font = get_pil_font((family, candidate_size, style))
@@ -928,7 +1089,6 @@ def fit_overlay_layout(
         candidate_box = get_text_bbox(candidate_text, candidate_font, candidate_spacing)
         fallback_text = candidate_text
         fallback_size = candidate_size
-        fallback_spacing = candidate_spacing
         text_width = float(candidate_box[2] - candidate_box[0])
         text_height = float(candidate_box[3] - candidate_box[1])
         if text_width <= usable_text_width and text_height <= usable_text_height:
@@ -944,64 +1104,6 @@ def fit_overlay_layout(
         text=fallback_text,
         font_value=(family, fallback_size, style),
         line_spacing=get_line_spacing(fallback_size, line_spacing_ratio),
-        fill_color=fill_color,
-        stroke_color=stroke_color,
-        corner_font_value=(family, corner_font_size, style),
-    )
-
-
-def fit_existing_wrapped_text_layout(
-    wrapped_text: str,
-    font_value: object,
-    width: int,
-    height: int,
-    *,
-    base_image=None,
-    background_path: Path | str | None = None,
-    stroke_width: int = DEFAULT_STROKE_WIDTH,
-    padding: int = DEFAULT_TEXT_PADDING,
-    min_text_size: int = DEFAULT_MIN_TEXT_SIZE,
-    line_spacing_ratio: float = DEFAULT_LINE_SPACING_RATIO,
-    corner_font_size: int = DEFAULT_CORNER_FONT_SIZE,
-) -> OverlayLayout:
-    """Fit deliberately line-broken text without changing its chosen wrapping.
-
-    What: Tests font sizes from requested down to minimum and measures the original
-    line breaks against available width and height.
-    Why included: User-authored or verse-structured breaks must remain intact.
-    Where used: Rendering paths that receive preformatted text blocks.
-    Returns: OverlayLayout with the best fitting size or the minimum-size fallback.
-    """
-    normalized_font = normalize_font_value(font_value)
-    family, requested_size, style = normalized_font
-    fill_color, stroke_color = choose_text_colors(base_image, background_path=background_path)
-    effective_stroke_width = get_effective_stroke_width(requested_size, stroke_width)
-    usable_text_width = max(60, int(width) - ((effective_stroke_width + padding) * 2))
-    usable_text_height = max(60, int(height) - ((effective_stroke_width + padding) * 2))
-    fallback_size = max(min_text_size, requested_size)
-    for candidate_size in range(max(min_text_size, requested_size), min_text_size - 1, -1):
-        candidate_font = get_pil_font((family, candidate_size, style))
-        if candidate_font is None:
-            continue
-        candidate_spacing = get_line_spacing(candidate_size, line_spacing_ratio)
-        candidate_box = get_text_bbox(wrapped_text, candidate_font, candidate_spacing)
-        text_width = float(candidate_box[2] - candidate_box[0])
-        text_height = float(candidate_box[3] - candidate_box[1])
-        fallback_size = candidate_size
-        if text_width <= usable_text_width and text_height <= usable_text_height:
-            return OverlayLayout(
-                text=wrapped_text,
-                font_value=(family, candidate_size, style),
-                line_spacing=candidate_spacing,
-                fill_color=fill_color,
-                stroke_color=stroke_color,
-                corner_font_value=(family, corner_font_size, style),
-            )
-    fallback_spacing = get_line_spacing(fallback_size, line_spacing_ratio)
-    return OverlayLayout(
-        text=wrapped_text,
-        font_value=(family, fallback_size, style),
-        line_spacing=fallback_spacing,
         fill_color=fill_color,
         stroke_color=stroke_color,
         corner_font_value=(family, corner_font_size, style),
@@ -1170,8 +1272,6 @@ def fit_text_fields_layout(
     valid_fields = [field for field in fields if str(field.get("text") or "").strip()]
     fill, stroke = choose_text_colors(base_image, background_path=background_path)
     usable_width = max(1, width - 36)
-    usable_height = max(1, height - 36)
-    gap = max(4, round(height * 0.03))
 
     layouts: list[OverlayLayout] = []
     for field in valid_fields:
@@ -1216,7 +1316,6 @@ def render_text_fields_overlay(
     )
     overlay = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    gap = max(4, round(height * 0.03))
     heights = []
     for layout in layouts:
         bounds = get_text_bbox(layout.text, get_pil_font(layout.font_value), layout.line_spacing)

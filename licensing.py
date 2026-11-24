@@ -172,10 +172,6 @@ class LicenseStatus:
     pricing_summary: str = ""
 
     @property
-    def is_licensed(self) -> bool:
-        return self.state in ("licensed", "developer")
-
-    @property
     def shows_watermark(self) -> bool:
         return self.state == "unlicensed"
 

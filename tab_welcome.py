@@ -39,8 +39,6 @@ except ImportError:
     imageio = None
 
 
-WELCOME_PREVIEW_WIDTH = 360
-WELCOME_PREVIEW_HEIGHT = 203
 WELCOME_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".mpg", ".mpeg"}
 WELCOME_PREVIEW_MAX_TEXT_HEIGHT_RATIO = 0.08
 WELCOME_PREVIEW_MAX_TEXT_MULTIPLIER = 2
@@ -1048,15 +1046,6 @@ def build_welcome_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         selected_style = str(display_font_style.get() or "normal").lower() if isinstance(display_font_style, tk.StringVar) else style_name
         return (family, font_size, selected_style)
 
-    def get_current_preview_font_size(preview_label: tk.Label) -> int:
-        """What: Read the effective font size from the current Welcome preview font.
-
-        Why included: Callers need the displayed size after field overrides are applied.
-        Where used: Welcome preview sizing helpers.
-        Returns: Effective font size.
-        """
-        return int(get_preview_font_value(preview_label)[1])
-
     def update_font_button_label(font_button: tk.Button, preview_label: tk.Label) -> None:
         """What: Refresh all Welcome field font buttons to show their selected sizes.
 
@@ -1066,82 +1055,6 @@ def build_welcome_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         """
         for field, button in field_size_buttons.items():
             button.configure(text=f"Font {int(field_size_vars[field].get())}")
-
-    def draw_preview_sections(draw, preview_width: int, preview_height: int, stroke_width: int, preview_font, line_spacing: int, fill_color: str, stroke_color: str) -> bool:
-        """What: Draw combined Welcome and birthday sections with centered and left alignment.
-
-        Why included: Combined display mode preserves distinct visual placement for each section.
-        Where used: Sectioned overlay rendering for the Welcome preview.
-        Returns: True when sectioned drawing handled the content; otherwise False.
-        """
-        sections = get_preview_text_sections()
-        if not sections.get("combine_enabled"):
-            return False
-        centered_text = str(sections.get("centered_text") or "").strip()
-        centered_detail_text = str(sections.get("centered_detail_text") or "").strip()
-        detail_section_text = str(sections.get("detail_text") or "").strip()
-        if not centered_detail_text and not detail_section_text:
-            return False
-
-        usable_width = max(60, preview_width - ((stroke_width + 18) * 2))
-        centered_wrapped = wrap_welcome_preview_text_to_width(centered_text, preview_font, usable_width, stroke_width) if centered_text else ""
-        centered_detail_wrapped = wrap_welcome_preview_text_to_width(centered_detail_text, preview_font, usable_width, stroke_width) if centered_detail_text else ""
-        detail_wrapped = wrap_welcome_preview_text_to_width(detail_section_text, preview_font, usable_width, stroke_width)
-
-        centered_box = draw.multiline_textbbox((0, 0), centered_wrapped, font=preview_font, align="center", spacing=line_spacing, stroke_width=stroke_width) if centered_wrapped else (0, 0, 0, 0)
-        centered_detail_box = draw.multiline_textbbox((0, 0), centered_detail_wrapped, font=preview_font, align="center", spacing=line_spacing, stroke_width=stroke_width) if centered_detail_wrapped else (0, 0, 0, 0)
-        detail_box = draw.multiline_textbbox((0, 0), detail_wrapped, font=preview_font, align="left", spacing=line_spacing, stroke_width=stroke_width)
-
-        centered_height = float(centered_box[3] - centered_box[1]) if centered_wrapped else 0.0
-        centered_detail_height = float(centered_detail_box[3] - centered_detail_box[1]) if centered_detail_wrapped else 0.0
-        detail_height = float(detail_box[3] - detail_box[1])
-        top_gap = float(max(line_spacing, round(max(1, int(preview_font.size if hasattr(preview_font, 'size') else 12)) * 0.56)) if centered_wrapped and centered_detail_wrapped else 0)
-        middle_gap = float(line_spacing if centered_wrapped and detail_wrapped and not centered_detail_wrapped else 0)
-        total_height = centered_height + top_gap + centered_detail_height + middle_gap + detail_height
-        current_top = (preview_height - total_height) / 2.0
-
-        if centered_wrapped:
-            centered_x = (preview_width / 2.0) - float(centered_box[0] + centered_box[2]) / 2.0
-            draw.multiline_text(
-                (centered_x, current_top - float(centered_box[1])),
-                centered_wrapped,
-                font=preview_font,
-                fill=fill_color,
-                stroke_width=stroke_width,
-                stroke_fill=stroke_color,
-                spacing=line_spacing,
-                align="center",
-            )
-            current_top += centered_height + top_gap
-
-        if centered_detail_wrapped:
-            centered_detail_x = (preview_width / 2.0) - float(centered_detail_box[0] + centered_detail_box[2]) / 2.0
-            draw.multiline_text(
-                (centered_detail_x, current_top - float(centered_detail_box[1])),
-                centered_detail_wrapped,
-                font=preview_font,
-                fill=fill_color,
-                stroke_width=stroke_width,
-                stroke_fill=stroke_color,
-                spacing=line_spacing,
-                align="center",
-            )
-            current_top += centered_detail_height
-        elif centered_wrapped and detail_wrapped:
-            current_top += middle_gap
-
-        left_x = float(stroke_width + 18) - float(detail_box[0])
-        draw.multiline_text(
-            (left_x, current_top - float(detail_box[1])),
-            detail_wrapped,
-            font=preview_font,
-            fill=fill_color,
-            stroke_width=stroke_width,
-            stroke_fill=stroke_color,
-            spacing=line_spacing,
-            align="left",
-        )
-        return True
 
     def refresh_upcoming_birthdays(upcoming_widget: tk.Text) -> None:
         """What: Populate the read-only birthday field with people in the next seven days.

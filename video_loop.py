@@ -22,8 +22,6 @@ except ImportError:
 logging.getLogger("imageio_ffmpeg").setLevel(logging.ERROR)
 
 
-PREWARM_SECONDS = 1.5
-
 
 def _close_quietly(reader) -> None:
     """What: Close an imageio reader, ignoring shutdown errors.
@@ -50,13 +48,18 @@ class LoopingVideoReader:
     Returns: Instances expose fps, path, frame_at_time(), next_frame(), and close().
     """
 
-    def __init__(self, path: str | Path, reader_kwargs: dict | None = None, preview_size: tuple[int, int] | None = (480, 270)) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        reader_kwargs: dict | None = None,
+        preview_size: tuple[int, int] | None = (480, 270),
+    ) -> None:
         """What: Open the clip, read its first frame, and estimate its frame count.
 
         Why included: The estimate lets the next loop's decoder warm up before the end.
-        Downscaling inside FFmpeg via ``size`` avoids piping raw 1080p frames for small
-        in-app preview thumbnails, freeing CPU/GPU bandwidth for the Secondary Screen.
-        Where used: Preview renderers when a video background becomes active.
+        Scaling inside FFmpeg avoids per-frame Python resizing: downscaling to fit
+        ``preview_size`` by default.
+        Where used: Preview renderers and the secondary video pump.
         Returns: None; raises when imageio is unavailable or the clip cannot be decoded.
         """
         if imageio is None:
@@ -149,9 +152,7 @@ class LoopingVideoReader:
         Where used: _frame() before each decode.
         Returns: None.
         """
-        if not self._frame_count:
-            return
-        if index < self._frame_count - int(PREWARM_SECONDS * self.fps):
+        if index < 0:
             return
         with self._lock:
             if self._closed or self._prewarming or self._standby is not None:

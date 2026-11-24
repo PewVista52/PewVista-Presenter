@@ -20,10 +20,7 @@ BUILD_STATUS_FILE_SUFFIX = ".build_status.json"
 BUILD_LOCK_FILE_SUFFIX = ".build.lock.json"
 MEANING_SEPARATOR = " | "
 STATUS_UPDATE_INTERVAL = 100
-BASE_SAVE_INTERVAL = 1024
 DETAIL_BUILD_VERSION = 6
-BUILD_LOCK_STALE_SECONDS = 60.0 * 60.0 * 6.0
-STATUS_SUMMARY_CACHE_SECONDS = 15.0
 SHARED_WORD_CACHE_NAMES = {
     "el": "greek",
     "he": "hebrew",
@@ -191,20 +188,6 @@ def normalize_word_key(token: str, source_language: str) -> str:
     if source_language == "he":
         collapsed_token = collapsed_token.replace("־", "")
     return normalize_text(unicodedata.normalize("NFC", collapsed_token)).strip("-'’־")
-
-
-def get_lookup_word(token: str, source_language: str) -> str:
-    """Apply language-specific spelling normalization to a lookup token.
-
-    What: Converts Greek terminal sigma to its standard final form.
-    Why included: Greek dictionaries may index lemma spellings with final sigma.
-    Where used: Lookup workflows that match source text to Greek lexicon entries.
-    Returns: Normalized lookup word; display token is not modified.
-    """
-    lookup_word = normalize_text(token)
-    if source_language == "el" and lookup_word.endswith("σ"):
-        return f"{lookup_word[:-1]}ς"
-    return lookup_word
 
 
 def load_strongs_lemma_index(word_cache_root: Path, source_language: str) -> dict[str, dict[str, object]]:
@@ -726,21 +709,6 @@ def process_is_running(process_id: int) -> bool:
     return True
 
 
-def build_lock_is_active(word_cache_root: Path, source_language: str) -> bool:
-    """What: Determine whether a language lock represents an active process.
-
-    Why included: UI should not launch duplicate deep-detail work while another process owns it.
-    Where used: Translation tab's Strong's update control.
-    Returns: True when the lock PID is currently running.
-    """
-    payload = load_build_lock(word_cache_root, source_language)
-    process_id = int(payload.get("pid") or 0)
-    created_at = float(payload.get("created_at") or 0.0)
-    if process_id > 0 and process_is_running(process_id):
-        return True
-    if created_at > 0.0 and (time.time() - created_at) <= BUILD_LOCK_STALE_SECONDS:
-        return False
-    return False
 
 
 def acquire_build_lock(word_cache_root: Path, source_language: str, owner_name: str) -> tuple[bool, dict[str, object]]:
@@ -820,16 +788,6 @@ def load_build_status(word_cache_root: Path, source_language: str) -> dict[str, 
     if not status_path.exists() and not status_path.with_suffix(status_path.suffix + ".tmp").exists():
         return {}
     return read_json_payload(status_path)
-
-
-def load_language_cache_summary(word_cache_root: Path, source_language: str) -> dict[str, object]:
-    """What: Load compact aggregate word-cache counts for one language.
-
-    Why included: UI summaries should avoid deserializing the complete word dictionary.
-    Where used: Translation tab status and progress presentation.
-    Returns: Summary mapping, or empty dictionary when absent/invalid.
-    """
-    return read_json_payload(get_word_cache_summary_path(word_cache_root, source_language))
 
 
 def build_language_cache_summary(words: dict[str, dict[str, str]], metadata: dict[str, object]) -> dict[str, object]:
@@ -1650,37 +1608,6 @@ def build_translation_tab(tab_frame: tk.Frame, context: dict[str, object]) -> No
         cached_directory = (state.get("word_directory_cache") or {}).get(cache_key)
         return cached_directory if isinstance(cached_directory, dict) else {}
 
-    def get_language_sources(source: dict[str, object]) -> list[dict[str, object]]:
-        """What: Collect every discovered source that shares the requested language code.
-
-        Why included: A language-wide dictionary cache records the complete source set it covers.
-        Where used: Cache completeness checks and Strong's update/build requests.
-        Returns: Source mappings with the same language_code.
-        """
-        source_language = str(source.get("language_code") or "")
-        return [
-            entry
-            for entry in (state.get("sources") or [])
-            if isinstance(entry, dict) and str(entry.get("language_code") or "") == source_language
-        ]
-
-    def dictionary_already_complete(source: dict[str, object], require_deep_complete: bool = False) -> bool:
-        """What: Check cache source coverage and base/deep completion metadata.
-
-        Why included: Avoids rebuilding a matching dictionary that already satisfies the request.
-        Where used: Translation build/status decisions before scheduling work.
-        Returns: True when metadata covers current language sources and required phases are complete.
-        """
-        metadata = load_word_cache_metadata(word_cache_root, source)
-        language_sources = get_language_sources(source)
-        if not word_cache_matches_sources(metadata, language_sources):
-            return False
-        if not bool(metadata.get("base_complete")):
-            return False
-        if require_deep_complete and not bool(metadata.get("deep_complete")):
-            return False
-        return True
-
     def render_selected_verse() -> None:
         """What: Load the selected verse, map its tokens to meanings, and rebuild table rows.
 
@@ -1843,110 +1770,6 @@ def build_translation_tab(tab_frame: tk.Frame, context: dict[str, object]) -> No
         else:
             book_var.set("")
         update_chapter_options()
-
-    def handle_deep_detail_success(result) -> None:
-        """What: Cache Strong's-enriched words, rerender, and mark the local update complete.
-
-        Why included: Background enrichment results must be reflected in the selected verse table.
-        Where used: on_success callback for the Strong's detail task.
-        Returns: None; clears active deep-detail state and updates progress text.
-        """
-        source = get_selected_source()
-        state["active_deep_detail_source_id"] = None
-        if isinstance(result, dict) and isinstance(source, dict):
-            state.setdefault("word_directory_cache", {})[get_word_directory_cache_key(source)] = result
-        render_selected_verse()
-        set_progress("Local Strong's update finished.", 1, 1)
-
-    def handle_deep_detail_error(error: Exception) -> None:
-        """What: Clear active deep-detail state and expose the worker failure in status.
-
-        Why included: Failed enrichment must not appear permanently active or silently fail.
-        Where used: on_error callback for the Strong's detail task.
-        Returns: None; updates the status label.
-        """
-        state["active_deep_detail_source_id"] = None
-        set_progress(f"Local Strong's update failed: {error}")
-
-    def ensure_strongs_meanings_for_language(source_language: str) -> None:
-        """What: Schedule one locked Strong's enrichment pass for all sources of a language.
-
-        Why included: Deep lexicon details are local, potentially expensive, and must not overlap
-        another UI/headless build.
-        Where used: Deep-detail/update action in the Translation tab.
-        Returns: None; reports unavailable sources, locks, worker support, and task progress.
-        """
-        if callable(is_tab_active) and not is_tab_active(tab_frame):
-            return
-        source = next(
-            (
-                candidate
-                for candidate in (state.get("sources") or [])
-                if isinstance(candidate, dict) and str(candidate.get("language_code") or "") == source_language
-            ),
-            None,
-        )
-        if not isinstance(source, dict):
-            set_progress(f"No cached {SHARED_WORD_CACHE_NAMES.get(source_language, source_language)} Bible source is available.")
-            return
-        cache_key = get_word_directory_cache_key(source)
-        language_sources = get_language_sources(source)
-        source_language = str(source.get("language_code") or "")
-        if state.get("active_deep_detail_source_id") == cache_key:
-            return
-        if build_lock_is_active(word_cache_root, source_language):
-            set_progress(f"A local Strong's update is already running for {SHARED_WORD_CACHE_NAMES.get(source_language, 'the selected language')}.")
-            return
-        if not callable(start_background_task):
-            set_progress("Background task support is unavailable, so the Strong's update cannot start.")
-            return
-
-        def worker(report_progress):
-            """What: Acquire the language lock, seed/load its dictionary, enrich entries, and release.
-
-            Why included: Competing builders must not duplicate scans or overwrite one another.
-            Where used: Background worker passed to start_background_task().
-            Returns: Enriched word directory; always releases its owned lock in finally.
-            """
-            acquired, lock_payload = acquire_build_lock(word_cache_root, source_language, f"local-strongs-{SHARED_WORD_CACHE_NAMES.get(source_language, source_language)}")
-            if not acquired:
-                owner_label = normalize_text(str(lock_payload.get("owner_name") or "another process"))
-                raise RuntimeError(f"A local update is already running via {owner_label}.")
-            try:
-                base_directory = load_word_directory(word_cache_root, source)
-                if not base_directory:
-                    base_directory = build_full_word_directory(source, word_cache_root, report_progress, source_group=language_sources)
-                source_words = list(base_directory.keys())
-                return enrich_word_directory_meanings(
-                    source,
-                    word_cache_root,
-                    source_words,
-                    base_directory,
-                    source_group=language_sources,
-                    mark_deep_complete=True,
-                    report_progress=report_progress,
-                )
-            finally:
-                release_build_lock(word_cache_root, source_language, lock_payload)
-
-        def on_progress(current, total, phase):
-            """What: Display phase and item counts reported by the Strong's worker.
-
-            Why included: Long lexicon passes need visible progress while the tab stays responsive.
-            Where used: on_progress callback for the Strong's update task.
-            Returns: None; updates the status/progress controls.
-            """
-            set_progress(f"{phase} for the local {SHARED_WORD_CACHE_NAMES.get(str(source.get('language_code') or ''), 'selected')} dictionary", current, total)
-
-        state["active_deep_detail_source_id"] = cache_key
-        set_progress(f"Preparing local Strong's update for {SHARED_WORD_CACHE_NAMES.get(str(source.get('language_code') or ''), 'the selected language')}...")
-        start_background_task(
-            f"translation_strongs_update_{cache_key}",
-            worker,
-            on_success=handle_deep_detail_success,
-            on_error=handle_deep_detail_error,
-            on_progress=on_progress,
-        )
 
     def handle_source_change(_event=None) -> None:
         """What: Refresh book/chapter/verse choices after the source selector changes.

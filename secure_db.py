@@ -37,8 +37,6 @@ except ImportError:
     import sqlite3 as _engine
     ENCRYPTION_AVAILABLE = False
 
-from sqlite3 import PARSE_COLNAMES, PARSE_DECLTYPES  # noqa: F401  (constants match both engines)
-
 Connection = _engine.Connection
 Cursor = _engine.Cursor
 Row = _engine.Row

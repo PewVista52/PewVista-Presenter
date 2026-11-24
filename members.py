@@ -9,7 +9,7 @@ import tkinter as tk
 from tkinter import messagebox
 from tkinter import ttk
 
-from app_paths import get_app_base_path, get_app_data_path
+from app_paths import get_app_data_path
 
 
 def get_members_db_path() -> Path:

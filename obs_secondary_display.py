@@ -86,8 +86,6 @@ WELCOME_RENDER_SIZE_BOOST = 1.15
 DEFAULT_SCROLL_SPEED = 7
 MIN_SCROLL_SPEED = 1
 MAX_SCROLL_SPEED = 20
-SECONDARY_CORNER_FONT_RATIO = 0.4
-SECONDARY_MIN_CORNER_FONT_SIZE = 12
 
 
 def normalize_scroll_speed_value(scroll_speed: object, default: int = DEFAULT_SCROLL_SPEED) -> int:
@@ -860,25 +858,6 @@ def _build_overlay_render_layout(text: str, font_value, width: int, height: int,
         corner_font_size=_get_secondary_corner_font_size(normalized_font, width, height),
     )
     return layout.text, serialize_overlay_font(layout.font_value)
-
-
-def compute_obs_overlay_render_layout(
-    text: str,
-    font_value,
-    width: int,
-    height: int,
-    scroll_enabled: bool,
-    serialize_overlay_font: Callable[[object], dict | None],
-) -> tuple[str, dict | None]:
-    """Expose the controller's overlay fitting calculation as a small public helper.
-
-    What: Delegates text, font, viewport, scroll, and font-serialization inputs to the
-    internal layout builder.
-    Why included: Tests and callers can verify browser overlay sizing without starting OBS.
-    Where used: OBS layout regression tests and external calculation checks.
-    Returns: Fitted text and serialized font mapping.
-    """
-    return _build_overlay_render_layout(text, font_value, width, height, scroll_enabled, serialize_overlay_font)
 
 
 class SecondaryStateServer:

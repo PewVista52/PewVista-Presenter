@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import queue
+import re
 import sqlite3
 import threading
 from datetime import datetime
@@ -14,9 +14,9 @@ import tkinter.font as tkfont
 from tkinter import messagebox
 from tkinter import ttk
 
-from display_bridge import load_display_queue_state, upsert_display_queue_item
+from display_bridge import upsert_display_queue_item
 from background_picker import open_background_picker
-from overlay_layout import SECONDARY_LAYOUT_SIZE_BOOST, choose_text_colors, fit_background_image, fit_overlay_layout, get_display_key_size, get_display_outline_width, get_display_text_color, is_display_key_hidden, normalize_font_value, render_overlay_image, scale_overlay_font_value
+from overlay_layout import SECONDARY_LAYOUT_SIZE_BOOST, fit_background_image, fit_overlay_layout, get_display_key_size, get_display_outline_width, get_display_text_color, is_display_key_hidden, normalize_font_value, render_overlay_image, render_sub_display_image, scale_overlay_font_value
 from app_paths import get_app_base_path, get_app_data_path, resolve_background_file
 from music_licensing import MUSIC_LICENSE_CHOICES, PUBLIC_DOMAIN_LABEL, format_music_license_attribution, normalize_license_provider
 from perf_logging import log_exception
@@ -44,144 +44,6 @@ LIBRARY_PREVIEW_MAX_TEXT_HEIGHT_RATIO = 0.08
 LIBRARY_PREVIEW_MAX_TEXT_MULTIPLIER = 2
 LIBRARY_PREVIEW_STROKE_WIDTH = 1
 LIBRARY_TAB_COLUMN_WEIGHTS = (4, 4, 3)
-
-
-def resolve_preview_font_path(font_family: str, font_style: str) -> Path | None:
-    """Resolve a supported Windows font family/style to its installed font file.
-
-    What: Looks up the font filename for the requested family and style.
-    Why included: Pillow preview fitting needs the installed face's pixel metrics.
-    Where used: get_preview_pil_font() before loading a cached font.
-    Returns: Existing font Path, or None when unsupported or unavailable.
-    """
-    windows_fonts = Path("C:/Windows/Fonts")
-    font_map = {
-        "segoe ui": {"normal": "segoeui.ttf", "bold": "segoeuib.ttf", "italic": "segoeuii.ttf", "bold italic": "segoeuiz.ttf"},
-        "arial": {"normal": "arial.ttf", "bold": "arialbd.ttf", "italic": "ariali.ttf", "bold italic": "arialbi.ttf"},
-        "calibri": {"normal": "calibri.ttf", "bold": "calibrib.ttf", "italic": "calibrii.ttf", "bold italic": "calibriz.ttf"},
-        "cambria": {"normal": "cambria.ttc", "bold": "cambriab.ttf", "italic": "cambriai.ttf", "bold italic": "cambriaz.ttf"},
-        "tahoma": {"normal": "tahoma.ttf", "bold": "tahomabd.ttf", "italic": "tahoma.ttf", "bold italic": "tahomabd.ttf"},
-    }
-    family_fonts = font_map.get(str(font_family).casefold())
-    if family_fonts is None:
-        return None
-    file_name = family_fonts.get(str(font_style).casefold(), family_fonts.get("normal"))
-    if not file_name:
-        return None
-    candidate = windows_fonts / file_name
-    return candidate if candidate.exists() else None
-
-
-@functools.lru_cache(maxsize=128)
-def _load_library_preview_pil_font_cached(font_path_str: str | None, size: int):
-    """What: Load a TrueType Library preview font or Pillow's default fallback.
-
-    Why included: Preview fitting requests the same faces repeatedly while users edit text.
-    Where used: get_preview_pil_font() through the bounded LRU cache.
-    Returns: Pillow font object.
-    """
-    if font_path_str is None:
-        try:
-            return ImageFont.load_default(size)
-        except TypeError:
-            return ImageFont.load_default()
-    try:
-        return ImageFont.truetype(font_path_str, size)
-    except OSError:
-        return ImageFont.load_default()
-
-
-def get_preview_pil_font(font_value):
-    """Load the cached Pillow font matching a Library preview font tuple.
-
-    What: Validates Pillow/input, normalizes family/size/style, resolves a font file,
-    and obtains its cached handle.
-    Why included: Preview measurements must use repeatable font metrics.
-    Where used: Verse preview text fitting and overlay rendering.
-    Returns: Pillow font, or None when Pillow/input is unavailable.
-    """
-    if ImageFont is None or not isinstance(font_value, tuple) or len(font_value) < 2:
-        return None
-    family = str(font_value[0])
-    size = max(10, abs(int(font_value[1])))
-    style = str(font_value[2]) if len(font_value) > 2 else "normal"
-    font_path = resolve_preview_font_path(family, style)
-    return _load_library_preview_pil_font_cached(str(font_path) if font_path else None, size)
-
-
-def get_library_preview_max_text_size(preview_height: int, base_size: int) -> int:
-    """Calculate the maximum Library preview font size from panel/base limits.
-
-    What: Applies both the preview-height ratio cap and the configured-size multiplier cap.
-    Why included: Preview text must remain readable without exceeding its fixed panel.
-    Where used: fit_preview_text() and fit_preview_text_for_render().
-    Returns: Maximum font candidate size in pixels.
-    """
-    scaled_height_cap = round(max(1, preview_height) * LIBRARY_PREVIEW_MAX_TEXT_HEIGHT_RATIO)
-    multiplied_base_cap = max(18, int(base_size) * LIBRARY_PREVIEW_MAX_TEXT_MULTIPLIER)
-    return max(18, min(scaled_height_cap, multiplied_base_cap))
-
-
-_LIBRARY_MEASURE_DRAW = None
-
-
-def get_shared_library_measure_draw():
-    """Return a lazily created one-pixel Pillow draw surface for text metrics.
-
-    What: Caches an ImageDraw object backed by a transparent 1x1 image.
-    Why included: Repeated word-width measurements should not allocate new images.
-    Where used: wrap_preview_text_to_width() and preview fitting loops.
-    Returns: Shared ImageDraw instance, or None when Pillow is unavailable.
-    """
-    global _LIBRARY_MEASURE_DRAW
-    if _LIBRARY_MEASURE_DRAW is None and Image is not None and ImageDraw is not None:
-        _LIBRARY_MEASURE_DRAW = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
-    return _LIBRARY_MEASURE_DRAW
-
-
-def wrap_preview_text_to_width(text: str, pil_font, max_width: int, stroke_width: int) -> str:
-    """Wrap Library preview text to measured width, including its outline.
-
-    What: Adds words while measured line width fits and preserves blank input lines.
-    Why included: Verse preview must not clip text at the fixed panel boundary.
-    Where used: fit_preview_text() and fit_preview_text_for_render().
-    Returns: Wrapped text; returns input unchanged when Pillow metrics are unavailable.
-    """
-    if Image is None or ImageDraw is None or pil_font is None or max_width <= 0:
-        return text
-    measure_draw = get_shared_library_measure_draw()
-    if measure_draw is None:
-        return text
-
-    def measure_width(value: str) -> float:
-        """What: Measure one candidate preview line in pixels including the stroke.
-
-        Why included: Word wrapping must account for the visible outline as well as glyphs.
-        Where used: wrap_preview_text_to_width() while assembling each line.
-        Returns: Pixel width, or zero for empty text.
-        """
-        if not value:
-            return 0.0
-        box = measure_draw.textbbox((0, 0), value, font=pil_font, stroke_width=stroke_width)
-        return float(box[2] - box[0])
-
-    wrapped_lines: list[str] = []
-    for raw_line in text.splitlines() or [text]:
-        if not raw_line.strip():
-            wrapped_lines.append("")
-            continue
-        words = raw_line.split()
-        current_line = ""
-        for word in words:
-            candidate = word if not current_line else f"{current_line} {word}"
-            if current_line and measure_width(candidate) > max_width:
-                wrapped_lines.append(current_line)
-                current_line = word
-            else:
-                current_line = candidate
-        if current_line:
-            wrapped_lines.append(current_line)
-    return "\n".join(wrapped_lines)
 
 
 def get_library_db_path() -> Path:
@@ -239,7 +101,8 @@ def ensure_library_schema() -> None:
                 author TEXT NOT NULL DEFAULT '',
                 year TEXT NOT NULL DEFAULT '',
                 license_info TEXT NOT NULL DEFAULT '',
-                verse_types_json TEXT NOT NULL DEFAULT '[]'
+                verse_types_json TEXT NOT NULL DEFAULT '[]',
+                verse_chords_json TEXT NOT NULL DEFAULT '[]'
             )
             """
         )
@@ -258,6 +121,8 @@ def ensure_library_schema() -> None:
             connection.execute("ALTER TABLE songs ADD COLUMN license_info TEXT NOT NULL DEFAULT ''")
         if "verse_types_json" not in song_columns:
             connection.execute("ALTER TABLE songs ADD COLUMN verse_types_json TEXT NOT NULL DEFAULT '[]'")
+        if "verse_chords_json" not in song_columns:
+            connection.execute("ALTER TABLE songs ADD COLUMN verse_chords_json TEXT NOT NULL DEFAULT '[]'")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS imported_song_pack_songs (song_ref TEXT PRIMARY KEY, imported_at TEXT NOT NULL)"
         )
@@ -400,7 +265,7 @@ def load_all_songs() -> list[dict[str, object]]:
     with connect_library_db() as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
-            "SELECT id, title, song_key, verses_json, created_at, updated_at, background_path, font_settings_json, license_provider, author, year, license_info, verse_types_json FROM songs ORDER BY LOWER(title), id"
+            "SELECT id, title, song_key, verses_json, created_at, updated_at, background_path, font_settings_json, license_provider, author, year, license_info, verse_types_json, verse_chords_json FROM songs ORDER BY LOWER(title), id"
         ).fetchall()
     songs: list[dict[str, object]] = []
     for row in rows:
@@ -412,6 +277,7 @@ def load_all_songs() -> list[dict[str, object]]:
                 "song_key": row["song_key"],
                 "verses": verses,
                 "verse_types": parse_verse_types_json(row["verse_types_json"], len(verses)),
+                "verse_chords": parse_verse_chords_json(row["verse_chords_json"], len(verses)),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "background_path": row["background_path"],
@@ -473,6 +339,100 @@ def parse_verse_types_json(payload: str | None, verse_count: int) -> list[str]:
     return (parts + ["Verse"] * verse_count)[:verse_count]
 
 
+def normalize_chord_entries(value: object) -> list[dict[str, object]]:
+    """What: Keep only well-formed chord markers from one verse.
+
+    Why included: Chord data is edited by hand and imported; bad entries must not break display.
+    Where used: parse_verse_chords_json() and the Insert Keys popup.
+    Returns: Markers with a non-negative character offset and a nonblank chord name, sorted by offset.
+    """
+    if not isinstance(value, list):
+        return []
+    entries: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        chord = str(item.get("chord") or "").strip()
+        try:
+            at = max(0, int(item.get("at", 0)))
+        except (TypeError, ValueError):
+            continue
+        if chord:
+            entries.append({"at": at, "chord": chord})
+    return sorted(entries, key=lambda entry: int(entry["at"]))
+
+
+def parse_verse_chords_json(payload: str | None, verse_count: int) -> list[list[dict[str, object]]]:
+    """What: Decode saved chord markers and align them with the song's verses.
+
+    Why included: Songs saved before chords existed have none, so they default to empty lists.
+    Where used: load_all_songs().
+    Returns: Exactly verse_count lists of chord markers.
+    """
+    try:
+        parsed = json.loads(payload or "[]")
+    except json.JSONDecodeError:
+        parsed = []
+    verses = parsed if isinstance(parsed, list) else []
+    chords = [normalize_chord_entries(item) for item in verses]
+    return (chords + [[] for _ in range(verse_count)])[:verse_count]
+
+
+SHARP_NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+FLAT_TO_SHARP = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#"}
+CHORD_ROOT_PATTERN = re.compile(r"^([A-G][#b]?)(.*)$")
+
+
+def _transpose_chord_root(token: str, steps: int) -> str:
+    match = CHORD_ROOT_PATTERN.match(token)
+    if not match:
+        return token
+    root = FLAT_TO_SHARP.get(match.group(1), match.group(1))
+    if root not in SHARP_NOTE_NAMES:
+        return token
+    return SHARP_NOTE_NAMES[(SHARP_NOTE_NAMES.index(root) + steps) % 12] + match.group(2)
+
+
+def transpose_chord_name(chord: str, steps: int) -> str:
+    """What: Shift a chord name by semitones, for example Bbm7 +1 becomes Cm7.
+
+    Why included: Insert Keys transpose must move slash bass notes as well as the root.
+    Where used: Insert Keys popup transpose buttons.
+    Returns: The transposed chord using sharp names; text that is not a chord is unchanged.
+    """
+    return "/".join(_transpose_chord_root(part, steps) for part in chord.split("/"))
+
+
+def lyric_word_slots(verse_text: str) -> list[tuple[int, str]]:
+    """What: List each word of a verse with its character offset in the verse text.
+
+    Why included: Insert Keys takes one chord per word, and the chord is stored at that word's offset.
+    Where used: Insert Keys popup.
+    Returns: (offset, word) pairs in reading order; whitespace and line breaks are skipped.
+    """
+    return [(match.start(), match.group()) for match in re.finditer(r"\S+", verse_text)]
+
+
+def build_chord_word_lines(verse_text: str, chords: list[dict[str, object]]) -> list[list[tuple[str, str]]]:
+    """What: Split each lyric line into (word, chord) pairs so the sub-display can place each chord above its word.
+
+    Why included: Chord positions are measured per word, not padded with spaces, because the lyric font is proportional.
+    Where used: refresh_sub_display().
+    Returns: One list per lyric line; each entry is (word, chord) where chord is "" when that word has none.
+    """
+    chord_at = {int(entry["at"]): str(entry["chord"]) for entry in chords}
+    lines: list[list[tuple[str, str]]] = []
+    offset = 0
+    for line in verse_text.split("\n"):
+        words: list[tuple[str, str]] = []
+        for match in re.finditer(r"\S+", line):
+            word_offset = offset + match.start()
+            words.append((match.group(), chord_at.get(word_offset, "")))
+        lines.append(words)
+        offset += len(line) + 1
+    return lines
+
+
 def describe_song_parts(part_types: list[str]) -> list[str]:
     """What: Build slide names such as "Verse 1", "Chorus", "Verse 2", "Bridge".
 
@@ -492,10 +452,10 @@ def describe_song_parts(part_types: list[str]) -> list[str]:
     return names
 
 
-def save_song_record(song_id: int | None, title: str, song_key: str, verses: list[str], background_path: str, license_provider: str = "", author: str = "", year: str = "", license_info: str = "", verse_types: list[str] | None = None) -> int:
+def save_song_record(song_id: int | None, title: str, song_key: str, verses: list[str], background_path: str, license_provider: str = "", author: str = "", year: str = "", license_info: str = "", verse_types: list[str] | None = None, verse_chords: list[list[dict[str, object]]] | None = None) -> int:
     """Insert a new song or update an existing song record.
 
-    What: Serializes verses, their part types, timestamps, license provider and information, author, and year.
+    What: Serializes verses, their part types, chord markers, timestamps, license provider and information, author, and year.
     Why included: Editor saves need one transactional persistence boundary.
     Where used: save_current_song() after validating the title.
     Returns: Persistent database ID for inserted or updated record.
@@ -504,6 +464,7 @@ def save_song_record(song_id: int | None, title: str, song_key: str, verses: lis
     timestamp = datetime.now().replace(microsecond=0).isoformat()
     verses_json = json.dumps(verses, ensure_ascii=False)
     verse_types_json = json.dumps([normalize_part_type(part) for part in (verse_types or [])][:len(verses)], ensure_ascii=False)
+    chords_json = json.dumps([normalize_chord_entries(item) for item in (verse_chords or [])][:len(verses)], ensure_ascii=False)
     normalized_provider = normalize_license_provider(license_provider)
     normalized_author = str(author or "").strip()
     normalized_year = str(year or "").strip()
@@ -512,20 +473,20 @@ def save_song_record(song_id: int | None, title: str, song_key: str, verses: lis
         if song_id is None:
             cursor = connection.execute(
                 """
-                INSERT INTO songs (title, song_key, verses_json, created_at, updated_at, background_path, font_settings_json, license_provider, author, year, license_info, verse_types_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO songs (title, song_key, verses_json, created_at, updated_at, background_path, font_settings_json, license_provider, author, year, license_info, verse_types_json, verse_chords_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (title, song_key, verses_json, timestamp, timestamp, background_path, "{}", normalized_provider, normalized_author, normalized_year, normalized_info, verse_types_json),
+                (title, song_key, verses_json, timestamp, timestamp, background_path, "{}", normalized_provider, normalized_author, normalized_year, normalized_info, verse_types_json, chords_json),
             )
             connection.commit()
             return int(cursor.lastrowid)
         connection.execute(
             """
             UPDATE songs
-            SET title = ?, song_key = ?, verses_json = ?, updated_at = ?, background_path = ?, license_provider = ?, author = ?, year = ?, license_info = ?, verse_types_json = ?
+            SET title = ?, song_key = ?, verses_json = ?, updated_at = ?, background_path = ?, license_provider = ?, author = ?, year = ?, license_info = ?, verse_types_json = ?, verse_chords_json = ?
             WHERE id = ?
             """,
-            (title, song_key, verses_json, timestamp, background_path, normalized_provider, normalized_author, normalized_year, normalized_info, verse_types_json, song_id),
+            (title, song_key, verses_json, timestamp, background_path, normalized_provider, normalized_author, normalized_year, normalized_info, verse_types_json, chords_json, song_id),
         )
         connection.commit()
         return int(song_id)
@@ -630,8 +591,6 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         "preview_text": "",
         "preview_fill_color": None,
         "preview_stroke_color": None,
-        "preview_overlay_cache_key": None,
-        "preview_overlay_image": None,
         "preview_render_request_id": 0,
         "preview_render_queue": None,
         "preview_background_target": "",
@@ -764,7 +723,8 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             save_button = tk.Button(editor_actions, text="Save")
             clear_button = tk.Button(editor_actions, text="Clear")
             delete_button = tk.Button(editor_actions, text="Delete")
-            editor_buttons = [new_button, add_verse_button, save_button, clear_button, delete_button]
+            insert_keys_button = tk.Button(editor_actions, text="Insert Keys")
+            editor_buttons = [new_button, add_verse_button, save_button, clear_button, delete_button, insert_keys_button]
             for button_index, button in enumerate(editor_buttons):
                 button.grid(row=0, column=button_index, sticky="w", padx=(0, 4))
             tab_widgets.extend([column_frame, title, form, title_label, title_entry, key_label, key_entry, license_label, license_picker, author_label, author_entry, year_label, year_entry, license_info_label, license_info_entry, background_label, background_value_label, background_button, verses_label, verses_area_frame, verses_host, verses_canvas, verses_scrollbar, verses_container, *editor_buttons])
@@ -772,16 +732,21 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             tab_inputs.extend([title_entry, key_entry, license_picker, author_entry, year_entry, license_info_entry, background_button, *editor_buttons])
             apply_layout_style([column_frame, form, title_entry, key_entry, license_picker, author_entry, year_entry, license_info_entry, background_value_label, background_button, verses_area_frame, verses_host, verses_canvas, verses_container, *editor_buttons], label_widgets=[title, title_label, key_label, license_label, author_label, year_label, license_info_label, background_label, background_value_label, verses_label], input_widgets=[title_entry, key_entry, license_picker, author_entry, year_entry, license_info_entry, background_button, *editor_buttons])
         else:
-            column_frame.rowconfigure(2, weight=1)
-            title = tk.Label(column_frame, text="Preview / Details", justify="center", anchor="center")
-            title.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            column_frame.rowconfigure(3, weight=1)
             preview_container, preview_label = build_preview_placeholder(column_frame, "Library Preview")
-            preview_container.grid(row=1, column=0, sticky="n", pady=(0, 8))
-            details = tk.Label(column_frame, text="No song selected", justify="left", anchor="nw")
-            details.grid(row=2, column=0, sticky="nsew")
-            tab_widgets.extend([column_frame, title, preview_container, preview_label, details])
-            tab_labels.extend([title, preview_label, details])
-            apply_layout_style([column_frame, preview_container], label_widgets=[title, preview_label, details])
+            preview_container.grid(row=0, column=0, sticky="n", pady=(0, 8))
+            sub_display_frame = tk.Frame(column_frame, bg="#000000", bd=1, relief="solid")
+            sub_display_frame.grid(row=1, column=0, sticky="n", pady=(0, 8))
+            sub_display_frame.grid_propagate(False)
+            sub_display_frame.rowconfigure(0, weight=1)
+            sub_display_frame.columnconfigure(0, weight=1)
+            sub_display_label = tk.Label(sub_display_frame, bg="#000000", borderwidth=0)
+            sub_display_label.grid(row=0, column=0, sticky="nsew")
+            sub_display_label.bind("<Configure>", lambda _event: draw_sub_display())
+            sub_display_state: dict[str, object] = {"lines": [], "photo": None}
+            tab_widgets.extend([column_frame, preview_container, preview_label, sub_display_frame])
+            tab_labels.extend([preview_label])
+            apply_layout_style([column_frame, preview_container], label_widgets=[preview_label])
 
     title_entry.configure(textvariable=title_var)
     key_entry.configure(textvariable=key_var)
@@ -917,8 +882,6 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         Where used: Selection, background, and renderer-setting updates.
         Returns: None; forces fresh fitting and overlay composition on next render.
         """
-        state["preview_overlay_cache_key"] = None
-        state["preview_overlay_image"] = None
         state["cached_text_overlay_key"] = None
         state["cached_text_overlay_image"] = None
         if reset_colors:
@@ -981,139 +944,7 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             state["background_path"] = path_str
         return path_str
 
-    def get_center_region_luminance(base_image) -> float:
-        """What: Average grayscale brightness behind the center-aligned preview text.
 
-        Why included: Automatic text colors should contrast with the main overlay region.
-        Where used: choose_preview_text_colors() when selecting preview fill/stroke.
-        Returns: Mean luminance from zero (black) through 255 (white).
-        """
-        width, height = base_image.size
-        left = max(0, int(width * 0.2))
-        top = max(0, int(height * 0.25))
-        right = min(width, int(width * 0.8))
-        bottom = min(height, int(height * 0.75))
-        sample = base_image.crop((left, top, right, bottom)).convert("L")
-        histogram = sample.histogram()
-        total_pixels = max(1, sum(histogram))
-        luminance_sum = sum(index * count for index, count in enumerate(histogram))
-        return float(luminance_sum) / float(total_pixels)
-
-    def choose_preview_text_colors(base_image) -> tuple[str, str]:
-        """What: Delegate preview fill/outline selection to shared overlay color logic.
-
-        Why included: Library preview and secondary output should use the same contrast policy.
-        Where used: ensure_preview_text_colors() before fitting verse text.
-        Returns: Fill and outline color pair.
-        """
-        bg_path = getattr(base_image, "_background_path", None) or get_current_background_path()
-        return choose_text_colors(base_image, background_path=bg_path)
-
-    def ensure_preview_text_colors(base_image) -> tuple[str, str]:
-        """What: Return cached preview colors or calculate and cache them from the background.
-
-        Why included: Animated/media previews should avoid repeated luminance analysis.
-        Where used: Preview image and scrolling-overlay rendering.
-        Returns: Cached or newly selected fill/stroke color pair.
-        """
-        fill_color = state.get("preview_fill_color")
-        stroke_color = state.get("preview_stroke_color")
-        if isinstance(fill_color, str) and isinstance(stroke_color, str):
-            return fill_color, stroke_color
-        fill_color, stroke_color = choose_preview_text_colors(base_image)
-        state["preview_fill_color"] = fill_color
-        state["preview_stroke_color"] = stroke_color
-        return fill_color, stroke_color
-
-    def fit_preview_text(base_image, verse_text: str):
-        """What: Wrap and shrink a verse until its text fits the preview image.
-
-        Why included: The local preview has fixed dimensions and must not clip long verses.
-        Where used: get_preview_overlay_image() for the simple local overlay path.
-        Returns: Wrapped text, Pillow font, and spacing; unavailable metrics return None/zero.
-        """
-        if ImageDraw is None or ImageFont is None:
-            return verse_text, None, 0
-        preview_width, preview_height = base_image.size
-        stroke_width = LIBRARY_PREVIEW_STROKE_WIDTH
-        usable_width = max(60, preview_width - ((stroke_width + 18) * 2))
-        usable_height = max(60, preview_height - ((stroke_width + 18) * 2))
-        base_family, base_size, base_style = get_preview_font_value()
-        max_size = get_library_preview_max_text_size(preview_height, base_size)
-        min_size = 12
-        fallback_text = verse_text
-        fallback_font = None
-        fallback_spacing = 6
-        measure_draw = get_shared_library_measure_draw()
-        if measure_draw is None:
-            return verse_text, None, 0
-        for candidate_size in range(max_size, min_size - 1, -2):
-            candidate_font = get_preview_pil_font((base_family, candidate_size, base_style))
-            if candidate_font is None:
-                continue
-            candidate_text = wrap_preview_text_to_width(verse_text, candidate_font, usable_width, stroke_width)
-            candidate_spacing = max(4, round(candidate_size * 0.28))
-            text_box = measure_draw.multiline_textbbox(
-                (0, 0),
-                candidate_text,
-                font=candidate_font,
-                align="center",
-                spacing=candidate_spacing,
-                stroke_width=stroke_width,
-            )
-            text_width = float(text_box[2] - text_box[0])
-            text_height = float(text_box[3] - text_box[1])
-            fallback_text = candidate_text
-            fallback_font = candidate_font
-            fallback_spacing = candidate_spacing
-            if text_width <= usable_width and text_height <= usable_height:
-                return candidate_text, candidate_font, candidate_spacing
-        return fallback_text, fallback_font, fallback_spacing
-
-    def get_preview_overlay_image(base_image):
-        """What: Create or reuse a cached transparent overlay for the current verse.
-
-        Why included: Text overlay composition is repeated during background animation.
-        Where used: Preview frame composition before alpha compositing.
-        Returns: Transparent RGBA overlay, or None when text/Pillow rendering is unavailable.
-        """
-        verse_text = str(state.get("preview_text") or "").strip()
-        if not verse_text or Image is None or ImageDraw is None or ImageFont is None:
-            return None
-        preview_width, preview_height = base_image.size
-        fill_color, stroke_color = ensure_preview_text_colors(base_image)
-        overlay_cache_key = (
-            preview_width,
-            preview_height,
-            verse_text,
-            *get_preview_font_value(),
-            fill_color,
-            stroke_color,
-        )
-        cached_key = state.get("preview_overlay_cache_key")
-        cached_overlay = state.get("preview_overlay_image")
-        if cached_key == overlay_cache_key and cached_overlay is not None:
-            return cached_overlay
-        wrapped_text, preview_font, line_spacing = fit_preview_text(base_image, verse_text)
-        if preview_font is None:
-            return None
-        overlay_image = Image.new("RGBA", (preview_width, preview_height), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay_image)
-        stroke_width = LIBRARY_PREVIEW_STROKE_WIDTH
-        draw.multiline_text(
-            (preview_width / 2.0, preview_height / 2.0),
-            wrapped_text,
-            font=preview_font,
-            fill=fill_color,
-            stroke_width=stroke_width,
-            stroke_fill=stroke_color,
-            spacing=line_spacing,
-            align="center",
-            anchor="mm",
-        )
-        state["preview_overlay_cache_key"] = overlay_cache_key
-        state["preview_overlay_image"] = overlay_image
-        return overlay_image
 
     def get_fitted_background_cached(source_image, bg_path, size: tuple[int, int], video: bool):
         """What: Fit a static background once per path and size, reusing the decoded result.
@@ -1228,51 +1059,6 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         if overlay_image is None:
             return rendered_image
         return Image.alpha_composite(rendered_image.convert("RGBA"), overlay_image).convert("RGB")
-
-    def fit_preview_text_for_render(base_image, verse_text: str, font_value: tuple[str, int, str]):
-        """What: Fit a verse using an explicitly supplied font tuple and preview dimensions.
-
-        Why included: Worker rendering snapshots font state so UI edits cannot mutate a render mid-flight.
-        Where used: render_preview_pil_image() when composing the full-resolution overlay.
-        Returns: Wrapped text, Pillow font, and line spacing.
-        """
-        if ImageDraw is None or ImageFont is None:
-            return verse_text, None, 0
-        preview_width, preview_height = base_image.size
-        stroke_width = LIBRARY_PREVIEW_STROKE_WIDTH
-        usable_width = max(60, preview_width - ((stroke_width + 18) * 2))
-        usable_height = max(60, preview_height - ((stroke_width + 18) * 2))
-        base_family, base_size, base_style = font_value
-        max_size = get_library_preview_max_text_size(preview_height, base_size)
-        min_size = 12
-        fallback_text = verse_text
-        fallback_font = None
-        fallback_spacing = 6
-        measure_draw = get_shared_library_measure_draw()
-        if measure_draw is None:
-            return verse_text, None, 0
-        for candidate_size in range(max_size, min_size - 1, -2):
-            candidate_font = get_preview_pil_font((base_family, candidate_size, base_style))
-            if candidate_font is None:
-                continue
-            candidate_text = wrap_preview_text_to_width(verse_text, candidate_font, usable_width, stroke_width)
-            candidate_spacing = max(4, round(candidate_size * 0.28))
-            text_box = measure_draw.multiline_textbbox(
-                (0, 0),
-                candidate_text,
-                font=candidate_font,
-                align="center",
-                spacing=candidate_spacing,
-                stroke_width=stroke_width,
-            )
-            text_width = float(text_box[2] - text_box[0])
-            text_height = float(text_box[3] - text_box[1])
-            fallback_text = candidate_text
-            fallback_font = candidate_font
-            fallback_spacing = candidate_spacing
-            if text_width <= usable_width and text_height <= usable_height:
-                return candidate_text, candidate_font, candidate_spacing
-        return fallback_text, fallback_font, fallback_spacing
 
     def compose_preview_frame(source_image):
         """What: Render one preview frame and wrap it as a Tk PhotoImage.
@@ -1808,6 +1594,22 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
                 invalidate_preview_overlay_cache()
                 schedule_preview_text_rerender(target_background)
         update_send_to_display_button_state()
+        refresh_sub_display_for_selected_verse()
+
+    def refresh_sub_display_for_selected_verse() -> None:
+        """What: Redraw the sub-display from the selected verse and the chords of the song being edited.
+
+        Why included: The panel follows verse selection and shows unsaved lyric edits.
+        Where used: select_verse_index() and after editor changes.
+        Returns: None.
+        """
+        song = get_song_by_id(state.get("selected_song_id"))
+        if song is None:
+            set_sub_display_lyrics([])
+            return
+        song_copy = dict(song)
+        song_copy["verses"] = get_editor_verses()
+        refresh_sub_display(song_copy, state.get("selected_verse_index"))
 
     def get_editor_verses() -> list[str]:
         """What: Read nonempty trimmed text from every verse editor row in order.
@@ -1832,6 +1634,16 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         Returns: Ordered part types such as Verse, Chorus, or Bridge.
         """
         return [normalize_part_type(row["part_var"].get()) for row in state["verse_rows"]
+                if row["text_widget"].get("1.0", tk.END).strip()]
+
+    def get_editor_verse_chords() -> list[list[dict[str, object]]]:
+        """What: Read chord markers of every nonempty verse row, aligned with get_editor_verses().
+
+        Why included: Chord markers are stored per verse and must stay in the same order as the lyrics.
+        Where used: Save and the Insert Keys popup.
+        Returns: One marker list per saved verse.
+        """
+        return [list(row.get("chords") or []) for row in state["verse_rows"]
                 if row["text_widget"].get("1.0", tk.END).strip()]
 
     def refresh_verse_row_labels() -> None:
@@ -1881,6 +1693,7 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             "verse_frame": verse_frame,
             "text_widget": verse_text_widget,
             "remove_button": remove_button,
+            "chords": [],
         }
         state["verse_rows"].append(verse_row)
 
@@ -1963,12 +1776,12 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         Returns: None; clears preview state for a missing song.
         """
         if song is None:
-            details.configure(text="No song selected")
             state["preview_text"] = "Library Preview"
             invalidate_preview_overlay_cache()
             refresh_preview_background(None)
             state["selected_verse_index"] = None
             set_send_to_display_button_for_song(None)
+            set_sub_display_lyrics([])
             return
         verses = song.get("verses", [])
         selected_verse_index = state.get("selected_verse_index")
@@ -1981,17 +1794,60 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         state["preview_text"] = preview_text
         invalidate_preview_overlay_cache()
         refresh_preview_background(background_var.get().strip() or str(song.get("background_path") or ""))
-        detail_lines = [
-            f"Title: {song.get('title') or ''}",
-            f"Key: {song.get('song_key') or ''}",
-            f"Music License: {normalize_license_provider(license_provider_var.get()) or PUBLIC_DOMAIN_LABEL}",
-            f"Author: {str(song.get('author') or '').strip() or author_var.get().strip() or 'None'}",
-            f"Year: {str(song.get('year') or '').strip() or year_var.get().strip() or 'None'}",
-            f"Verses: {len(verses)}",
-            f"Background: {song.get('background_path') or 'None'}",
-        ]
-        details.configure(text="\n".join(detail_lines))
         set_send_to_display_button_for_song(song)
+        refresh_sub_display(song, state.get("selected_verse_index"))
+
+    def refresh_sub_display(song: dict[str, object] | None, verse_index: int | None) -> None:
+        """What: Fill the black sub-display under the preview with the selected verse's lyrics and chords, sized to the main display's aspect ratio.
+
+        Why included: Singers see only the verse on screen, with its chords, at the same proportions as the main display.
+        Where used: refresh_details().
+        Returns: None; clears the panel when no song or verse is selected.
+        """
+        sub_display_width, sub_display_height = resolve_preview_size()
+        sub_display_frame.configure(width=sub_display_width, height=sub_display_height)
+        verses = [] if song is None else [str(verse) for verse in song.get("verses", [])]
+        if verse_index is None or not 0 <= int(verse_index) < len(verses):
+            set_sub_display_lyrics([])
+            return
+        verse_chords = song.get("verse_chords") or []
+        index = int(verse_index)
+        chords = verse_chords[index] if index < len(verse_chords) else []
+        set_sub_display_lyrics(build_chord_word_lines(verses[index], chords))
+
+    def set_sub_display_lyrics(lines: list[list[tuple[str, str]]]) -> None:
+        """What: Store the selected verse as word/chord lines and redraw the sub-display canvas.
+
+        Why included: The canvas redraws on resize, so the lines must be kept.
+        Where used: refresh_sub_display().
+        Returns: None.
+        """
+        sub_display_state["lines"] = lines
+        draw_sub_display()
+
+    def draw_sub_display() -> None:
+        """What: Render the stored verse with PIL at display resolution using the shared fit engine, then show it in the sub-display label.
+
+        Why included: Font size and spacing must match the secondary screen output, and chords must sit above their own words.
+        Where used: set_sub_display_lyrics() and the label Configure event.
+        Returns: None.
+        """
+        sub_display_label.configure(image="")
+        lines = sub_display_state["lines"]
+        if not lines or ImageTk is None:
+            return
+        canvas_width = sub_display_label.winfo_width() or resolve_preview_size()[0]
+        canvas_height = sub_display_label.winfo_height() or resolve_preview_size()[1]
+        display_bounds = get_display_bounds() if callable(get_display_bounds) else None
+        display_size = (
+            int((display_bounds or {}).get("width") or 1920),
+            int((display_bounds or {}).get("height") or 1080),
+        )
+        scaled = render_sub_display_image(lines, get_preview_font_value(), display_size, (canvas_width, canvas_height))
+        if scaled is None:
+            return
+        sub_display_state["photo"] = ImageTk.PhotoImage(scaled)
+        sub_display_label.configure(image=sub_display_state["photo"])
 
     def sync_background_display() -> None:
         """What: Mirror the current background variable into its visible display label.
@@ -2087,6 +1943,7 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         sync_background_display()
         verses = [str(v) for v in (song.get("verses", []) if song else [])] or [""]
         verse_types = list(song.get("verse_types") or []) if song else []
+        verse_chords = list(song.get("verse_chords") or []) if song else []
         existing_rows = state["verse_rows"]
         while len(existing_rows) > len(verses):
             removed = existing_rows.pop()
@@ -2101,8 +1958,10 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
                 text_widget.delete("1.0", tk.END)
                 if verse_text:
                     text_widget.insert("1.0", verse_text)
+                row["chords"] = list(verse_chords[verse_index]) if verse_index < len(verse_chords) else []
             else:
                 add_verse_row(verse_text, part_type, defer_refresh=True)
+                state["verse_rows"][-1]["chords"] = list(verse_chords[verse_index]) if verse_index < len(verse_chords) else []
                 newly_created.append(state["verse_rows"][-1])
         if newly_created:
             batch_widgets: list[tk.Widget] = []
@@ -2223,6 +2082,99 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         clear_editor(reset_selection=True)
         title_entry.focus_set()
 
+    def open_insert_keys_popup() -> None:
+        """What: Open a window to type chords above each lyric line of every verse.
+
+        Why included: Musicians place chords over words; Apply stores them as offsets into the verse text.
+        Where used: Insert Keys button in the Song Editor.
+        Returns: None; Apply writes the chord markers back to the editor rows, Cancel discards them.
+        """
+        verse_rows = [row for row in state["verse_rows"] if row["text_widget"].get("1.0", tk.END).strip()]
+        if not verse_rows:
+            messagebox.showinfo("Insert Keys", "Add lyrics to a verse first.", parent=tab_frame.winfo_toplevel())
+            return
+
+        popup = tk.Toplevel(tab_frame.winfo_toplevel())
+        popup.title("Insert Keys")
+        popup.geometry("760x560")
+        popup.transient(tab_frame.winfo_toplevel())
+
+        quick_frame = tk.Frame(popup)
+        quick_frame.pack(fill="x", padx=8, pady=(8, 4))
+        scroll_host = tk.Frame(popup)
+        scroll_host.pack(fill="both", expand=True, padx=8, pady=4)
+        scroll_canvas = tk.Canvas(scroll_host, highlightthickness=0)
+        scroll_bar = tk.Scrollbar(scroll_host, orient="vertical", command=scroll_canvas.yview)
+        scroll_canvas.configure(yscrollcommand=scroll_bar.set)
+        scroll_bar.pack(side="right", fill="y")
+        scroll_canvas.pack(side="left", fill="both", expand=True)
+        content = tk.Frame(scroll_canvas)
+        scroll_canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind("<Configure>", lambda _event: scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all")))
+
+        mono = ("Consolas", 11)
+        line_entries: list[tk.StringVar] = []
+        last_focused: dict[str, tk.Entry | None] = {"entry": None}
+        verse_chord_maps: list[tuple[dict, list[tuple[int, tk.StringVar]]]] = []
+
+        for verse_number, row in enumerate(verse_rows, start=1):
+            verse_text = row["text_widget"].get("1.0", tk.END).strip()
+            tk.Label(content, text=f"Verse {verse_number}", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 2))
+            markers_by_offset = {int(m["at"]): str(m["chord"]) for m in (row.get("chords") or [])}
+            verse_entries: list[tuple[int, tk.StringVar]] = []
+            line_start = 0
+            for lyric_line in verse_text.split("\n"):
+                line_words = tk.Frame(content)
+                line_words.pack(anchor="w", pady=(0, 4))
+                for column, (word_offset, word) in enumerate(lyric_word_slots(lyric_line)):
+                    at = line_start + word_offset
+                    chord_var = tk.StringVar(value=markers_by_offset.get(at, ""))
+                    chord_entry = tk.Entry(line_words, textvariable=chord_var, font=mono, width=max(4, len(word)))
+                    chord_entry.grid(row=0, column=column, sticky="w", padx=(0, 8))
+                    chord_entry.bind("<FocusIn>", lambda _e, w=chord_entry: last_focused.__setitem__("entry", w))
+                    tk.Label(line_words, text=word, font=mono).grid(row=1, column=column, sticky="w", padx=(0, 8))
+                    verse_entries.append((at, chord_var))
+                    line_entries.append(chord_var)
+                if not lyric_line.strip():
+                    tk.Label(line_words, text=" ", font=mono).grid(row=1, column=0)
+                line_start += len(lyric_line) + 1
+            verse_chord_maps.append((row, verse_entries))
+
+        def insert_chord(chord: str) -> None:
+            target = last_focused["entry"]
+            if target is None:
+                return
+            target.delete(0, tk.END)
+            target.insert(0, chord)
+
+        def transpose(steps: int) -> None:
+            for chord_var in line_entries:
+                text = chord_var.get().strip()
+                if text:
+                    chord_var.set(transpose_chord_name(text, steps))
+
+        quick_chords = ["C", "D", "E", "F", "G", "A", "B", "Am", "Bm", "Dm", "Em", "G7", "C7", "D7", "A7", "E7"]
+        for index, chord in enumerate(quick_chords):
+            tk.Button(quick_frame, text=chord, width=4,
+                      command=lambda c=chord: insert_chord(c)).grid(row=index // 8, column=index % 8, padx=2, pady=2)
+        transpose_frame = tk.Frame(quick_frame)
+        transpose_frame.grid(row=0, column=8, rowspan=2, padx=(16, 0), sticky="n")
+        tk.Button(transpose_frame, text="Transpose -1", command=lambda: transpose(-1)).pack(fill="x", pady=2)
+        tk.Button(transpose_frame, text="Transpose +1", command=lambda: transpose(1)).pack(fill="x", pady=2)
+
+        def apply_and_close() -> None:
+            for row, verse_entries in verse_chord_maps:
+                new_markers = [{"at": at, "chord": var.get().strip()}
+                               for at, var in verse_entries if var.get().strip()]
+                row["chords"] = normalize_chord_entries(new_markers)
+            popup.destroy()
+
+        button_row = tk.Frame(popup)
+        button_row.pack(fill="x", padx=8, pady=(4, 8))
+        tk.Button(button_row, text="Apply", command=apply_and_close).pack(side="right", padx=4)
+        tk.Button(button_row, text="Cancel", command=popup.destroy).pack(side="right", padx=4)
+        popup.grab_set()
+
     def add_verse_break() -> None:
         """What: Add an empty verse row, select it, and focus its text editor.
 
@@ -2259,6 +2211,7 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             year_var.get(),
             license_info_var.get(),
             get_editor_verse_types(),
+            verse_chords=get_editor_verse_chords(),
         )
         state["selected_song_id"] = song_id
         refresh_song_list(reload_db=True)
@@ -2315,6 +2268,7 @@ def build_library_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
     save_button.configure(command=save_current_song)
     clear_button.configure(command=lambda: clear_editor(reset_selection=False))
     delete_button.configure(command=delete_current_song)
+    insert_keys_button.configure(command=lambda: open_insert_keys_popup())
 
     populate_editor(None)
     if is_library_tab_active():

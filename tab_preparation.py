@@ -12,7 +12,7 @@ from tkinter import messagebox, ttk
 from display_bridge import load_display_queue_state, save_display_queue_state, upsert_display_queue_item
 from background_picker import VIDEO_EXTENSIONS, open_background_picker
 from text_size_picker import open_text_size_picker
-from overlay_layout import build_sized_text_fields, fit_background_image, fit_text_fields_layout, get_pil_font, get_text_bbox, render_text_fields_overlay
+from overlay_layout import build_sized_text_fields, fit_background_image, fit_text_fields_layout, get_display_outline_width, get_pil_font, get_text_bbox, render_text_fields_overlay
 from app_paths import get_app_base_path, resolve_background_file
 from perf_logging import log_exception
 from video_loop import LoopingVideoReader
@@ -91,7 +91,6 @@ def build_preparation_tab(tab_frame: tk.Frame, context: dict[str, object]) -> No
         "preview_needs_refresh": True,
     }
     app_root = get_app_base_path()
-    backgrounds_root = app_root / "Backgrounds"
 
     def is_preparation_tab_active() -> bool:
         """What: Check whether this preparation frame is the selected notebook page.
@@ -607,29 +606,6 @@ def build_preparation_tab(tab_frame: tk.Frame, context: dict[str, object]) -> No
         """
         raw_value = str(state.get("background_path") or "").strip()
         background_display_var.set(raw_value or "None")
-
-    def list_preparation_background_choices() -> list[str]:
-        """What: List supported image/GIF files beneath the app Backgrounds directory.
-
-        Why included: The shared picker needs project-relative media choices.
-        Where used: choose_background() before opening the background dialog.
-        Returns: Sorted app-relative paths; unsupported files and missing directories are skipped.
-        """
-        background_paths: list[str] = []
-        if not backgrounds_root.exists():
-            return background_paths
-        for candidate in backgrounds_root.rglob("*"):
-            if not candidate.is_file():
-                continue
-            suffix = candidate.suffix.lower()
-            if suffix not in {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"}:
-                continue
-            try:
-                relative_path = candidate.relative_to(app_root)
-            except ValueError:
-                relative_path = candidate
-            background_paths.append(relative_path.as_posix())
-        return sorted(background_paths, key=str.casefold)
 
     def resolve_preparation_background_path(background_path: str | None) -> Path | None:
         """What: Resolve a saved preparation background as absolute or app-relative path.
@@ -1207,7 +1183,6 @@ def build_preparation_tab(tab_frame: tk.Frame, context: dict[str, object]) -> No
         }
         if not body_text and not header_text:
             queue_item["allow_empty_text"] = True
-        sent_selection_count = len([entry for entry in verse_entries if str(entry.get("text") or "").strip()])
 
         def save_preparation_item() -> bool:
             """What: Upsert the composed Preparation item by source and retain its queue slot.
@@ -1351,14 +1326,12 @@ def build_preparation_tab(tab_frame: tk.Frame, context: dict[str, object]) -> No
             tab_inputs.extend([selected_block_text])
             apply_layout_style([column_frame, block_cards_host, block_cards_canvas, selected_block_text], label_widgets=[title, details], input_widgets=[selected_block_text])
         else:
-            column_frame.rowconfigure(2, weight=1)
-            title = tk.Label(column_frame, text="Preview / Details", justify="center", anchor="center")
-            title.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            column_frame.rowconfigure(1, weight=1)
             preview_container, preview_label = build_preview_placeholder(column_frame, "")
-            preview_container.grid(row=1, column=0, sticky="n", pady=(0, 8))
-            tab_widgets.extend([column_frame, title, preview_container, preview_label])
-            tab_labels.extend([title, preview_label])
-            apply_layout_style([column_frame, preview_container], label_widgets=[title, preview_label])
+            preview_container.grid(row=0, column=0, sticky="n", pady=(0, 8))
+            tab_widgets.extend([column_frame, preview_container, preview_label])
+            tab_labels.extend([preview_label])
+            apply_layout_style([column_frame, preview_container], label_widgets=[preview_label])
 
     state["header_var"].trace_add("write", handle_header_changed)
     if isinstance(text_block, tk.Text):

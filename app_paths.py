@@ -177,17 +177,6 @@ def save_branding_settings(values: dict[str, str], app_base_path: Path | None = 
     overrides_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
 
 
-def get_app_display_name(app_base_path: Path | None = None) -> str:
-    """What: Return the church/program name chosen during installation or in the app.
-
-    Why included: Customers can brand their shared installation without changing its package identity.
-    Where used: Main window and generated desktop/Start Menu shortcuts.
-    Returns: Configured church name, or a neutral first-run label.
-    """
-    value = str(get_branding_settings(app_base_path).get("church_name") or "").strip()
-    return value or "Your Church"
-
-
 def get_default_background_path(app_base_path: Path | None = None) -> Path:
     """Resolve the installer's optional shared background or bundled default.
 

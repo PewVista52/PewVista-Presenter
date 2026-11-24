@@ -12,8 +12,14 @@ from tkinter import ttk
 
 from display_bridge import clear_display_queue_items, list_saved_service_entries, load_display_queue_state, move_display_queue_item, remove_display_queue_item, restore_display_queue_from_service_entry, set_display_queue_item_active, set_display_queue_item_selected_verse, toggle_display_queue_item_active
 from perf_logging import log_exception, log_timing
-from overlay_layout import get_bible_locked_font_value
+from overlay_layout import get_bible_locked_font_value, render_sub_display_image
 from music_licensing import normalize_license_provider
+from tab_library import build_chord_word_lines, load_all_songs
+
+try:
+    from PIL import ImageTk
+except ImportError:
+    ImageTk = None
 
 
 DISPLAY_TAB_COLUMN_WEIGHTS = (4, 4, 3)
@@ -117,6 +123,12 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
     selected_font_style = context.get("selected_font_style")
     selected_font_size = context.get("selected_font_size")
     preparation_state = context.get("preparation_state")
+    mirror_controller = context.get("mirror_controller")
+    sub_display_frame: tk.Frame | None = None
+    sub_display_title: tk.Label | None = None
+    sub_display_image: tk.Label | None = None
+    sub_display_next: tk.Label | None = None
+    sub_display_state: dict[str, object] = {"photo": None, "key": None}
     queue_items_container: tk.Frame | None = None
     queue_scroll_canvas: tk.Canvas | None = None
     verses_items_container: tk.Frame | None = None
@@ -257,6 +269,24 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
                 return queue_item
         return None
 
+    def get_next_queue_item() -> dict[str, object] | None:
+        """What: Return the queue item that follows the active item in queue order.
+
+        Why included: The sub-display shows the next song's title and key so the singer can prepare.
+        Where used: refresh_sub_display_panel().
+        Returns: Following queue mapping, or None when nothing is active or it is the last item.
+        """
+        queue_items = state.get("queue_items") or []
+        if not isinstance(queue_items, list):
+            return None
+        for index, queue_item in enumerate(queue_items):
+            if isinstance(queue_item, dict) and bool(queue_item.get("active")):
+                for next_item in queue_items[index + 1 :]:
+                    if isinstance(next_item, dict):
+                        return next_item
+                return None
+        return None
+
     def build_items_signature(items: object) -> str:
         """What: Serialize a list of state items as compact deterministic JSON.
 
@@ -267,24 +297,6 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         if not isinstance(items, list):
             items = []
         return json.dumps(items, sort_keys=True, separators=(",", ":"))
-
-    def get_selected_queue_index() -> int:
-        """What: Find the selected item's current position in the queue.
-
-        Why included: Row actions and selection logic need an index derived from stable ID.
-        Where used: Queue selection and view updates.
-        Returns: Zero-based index, or -1 when no selected item is present.
-        """
-        selected_item_id = str(state.get("selected_queue_item_id") or "")
-        if not selected_item_id:
-            return -1
-        queue_items = state.get("queue_items") or []
-        if not isinstance(queue_items, list):
-            return -1
-        for index, queue_item in enumerate(queue_items):
-            if isinstance(queue_item, dict) and str(queue_item.get("id") or "") == selected_item_id:
-                return index
-        return -1
 
     def format_queue_label(queue_item: dict[str, object]) -> str:
         """What: Choose the display title from title, unique key, or an Untitled fallback.
@@ -470,18 +482,6 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             return
         state["last_live_payload"] = live_payload
         handle_display_live_change(live_payload, force=force)
-
-    def clear_live_output(force: bool = True) -> None:
-        """What: Send an empty payload to clear the local and secondary live output.
-
-        Why included: Explicit clear actions must remove previously active content.
-        Where used: Clear Live control and queue-reset workflows.
-        Returns: None; no-ops when the live-change callback is unavailable.
-        """
-        if not callable(handle_display_live_change):
-            return
-        state["last_live_payload"] = None
-        handle_display_live_change(None, force=force)
 
     def request_push_live_selection(delay_ms: int = 0, force: bool = False) -> None:
         """What: Coalesce pending live-payload pushes into one delayed callback.
@@ -1087,7 +1087,6 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             bind_mousewheel_scroll(empty_label, verses_scroll_canvas)
             return
 
-        source_value = str((queue_item or {}).get("source") or "").strip().casefold()
         selected_index = max(0, min(int(state.get("selected_verse_index") or 0), max(0, len(verses) - 1)))
         if should_render_bible_columns_in_display_details(queue_item):
             bible_page = tk.Frame(verses_items_container, bd=1, relief="solid", padx=10, pady=12)
@@ -1201,6 +1200,91 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
 
         state["details_rebuild_after_id"] = tab_frame.after_idle(rebuild_when_idle)
 
+    def get_sub_display_font_value() -> tuple[str, int, str]:
+        """What: Build the sub-display font from the Display tab's font family, style, and size.
+
+        Why included: The sub-display must use the same font settings as the secondary screen.
+        Where used: refresh_sub_display_panel().
+        Returns: Family, integer size, and style string.
+        """
+        family_var = context.get("display_font_family")
+        style_var = context.get("display_font_style")
+        family = str(family_var.get()) if family_var is not None else ""
+        style = str(style_var.get()) if style_var is not None else "normal"
+        try:
+            size = int(selected_font_size.get()) if selected_font_size is not None else 12
+        except (tk.TclError, ValueError):
+            size = 12
+        return (family or "Segoe UI", size, style or "normal")
+
+    def get_active_verse_word_lines() -> list[list[tuple[str, str]]]:
+        """What: Return the active queue item's selected verse as word/chord lines.
+
+        Why included: The sub-display shows the same chord layout as the Library sub-display.
+        Where used: refresh_sub_display_panel().
+        Returns: Word/chord lines, or an empty list when the active item is not a song.
+        """
+        active_item = get_active_queue_item()
+        if active_item is None:
+            return []
+        source_item_id = str(active_item.get("source_item_id") or "")
+        if not source_item_id:
+            return []
+        song = next((entry for entry in load_all_songs() if str(entry.get("id")) == source_item_id), None)
+        if song is None:
+            return []
+        verses = [str(verse) for verse in song.get("verses", [])]
+        if not verses:
+            return []
+        verse_index = max(0, min(len(verses) - 1, int(active_item.get("selected_verse_index") or 0)))
+        verse_chords = song.get("verse_chords") or []
+        chords = verse_chords[verse_index] if verse_index < len(verse_chords) else []
+        return build_chord_word_lines(verses[verse_index], chords)
+
+    def refresh_sub_display_panel() -> None:
+        """What: Show the active verse with chords and the next item's title and key in the Display tab sub-display.
+
+        Why included: Singers preview the Library's chord layout and see what comes next while the secondary screen is active.
+        Where used: refresh_details() and the Activate Secondary Screen checkbox trace.
+        Returns: None; hides the panel when the secondary screen is off.
+        """
+        if sub_display_frame is None or sub_display_image is None or sub_display_title is None or sub_display_next is None:
+            return
+        enabled_var = getattr(mirror_controller, "enabled_var", None)
+        if enabled_var is None or not bool(enabled_var.get()):
+            sub_display_frame.grid_remove()
+            sub_display_image.configure(image="")
+            sub_display_state["photo"] = None
+            return
+        sub_display_frame.grid(row=1, column=0, sticky="nsew")
+        get_size = context.get("get_preview_size")
+        preview_width, preview_height = get_size() if callable(get_size) else (360, 203)
+        sub_display_frame.configure(width=preview_width, height=preview_height)
+        canvas_height = max(1, int(preview_height) - (sub_display_next.winfo_reqheight() or 28))
+        get_bounds = context.get("get_display_bounds")
+        display_bounds = get_bounds() if callable(get_bounds) else None
+        display_size = (
+            int((display_bounds or {}).get("width") or 1920),
+            int((display_bounds or {}).get("height") or 1080),
+        )
+        active_item = get_active_queue_item()
+        sub_display_title.configure(text=str(active_item.get("title") or "Untitled") if active_item else "No Active Item")
+        next_item = get_next_queue_item()
+        if next_item is None:
+            sub_display_next.configure(text="Next: None")
+        else:
+            next_key = extract_preview_key(next_item)
+            next_text = f"Next: {next_item.get('title') or 'Untitled'}"
+            sub_display_next.configure(text=f"{next_text} - Key: {next_key}" if next_key else next_text)
+        word_lines = get_active_verse_word_lines()
+        scaled = render_sub_display_image(word_lines, get_sub_display_font_value(), display_size, (int(preview_width), canvas_height)) if ImageTk is not None and word_lines else None
+        if scaled is None:
+            sub_display_image.configure(image="")
+            sub_display_state["photo"] = None
+            return
+        sub_display_state["photo"] = ImageTk.PhotoImage(scaled)
+        sub_display_image.configure(image=sub_display_state["photo"])
+
     def refresh_details() -> None:
         """What: Synchronize the details title, verse view, status, and action states.
 
@@ -1219,6 +1303,7 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             refresh_button.configure(state="normal")
             if clear_queue is not None:
                 clear_queue.configure(state="normal" if state.get("queue_items") else "disabled")
+            refresh_sub_display_panel()
             return
         details_signature = build_details_signature(queue_item)
         if details_signature != state.get("last_details_signature"):
@@ -1244,6 +1329,7 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         refresh_button.configure(state="normal")
         if clear_queue is not None:
             clear_queue.configure(state="normal" if queue_items else "disabled")
+        refresh_sub_display_panel()
 
     def preload_queued_bibles() -> None:
         """What: Capture Bible renderer settings and warm passage layouts on a worker.
@@ -1295,7 +1381,6 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         refresh_started_at = time.perf_counter()
         queue_items = list(bridge_state.get("queue_items") or [])
         queue_signature = build_items_signature(queue_items)
-        same_queue = queue_signature == state.get("last_queue_signature")
         previous_selected_item_id = str(state.get("selected_queue_item_id") or "")
         state["queue_items"] = queue_items
         preload_queued_bibles()
@@ -1676,21 +1761,6 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
         display_state["set_queue_item_active"] = set_queue_item_active
         display_state["deactivate_all_queue_items"] = deactivate_all_queue_items
 
-    def move_selected_item(step: int) -> None:
-        """What: Move the currently selected queue item by the requested step.
-
-        Why included: Footer actions reuse the stable-ID row mutation operation.
-        Where used: Selected-item movement controls.
-        Returns: None; no-ops when selection or ID is absent.
-        """
-        queue_item = get_selected_queue_item()
-        if queue_item is None:
-            return
-        item_id = str(queue_item.get("id") or "")
-        if not item_id:
-            return
-        move_queue_item_by_id(item_id, step)
-
     def remove_queue_item_by_id(item_id: str) -> None:
         """What: Persist removal by stable ID and refresh the queue from the bridge.
 
@@ -1705,21 +1775,6 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             lambda: remove_display_queue_item(item_id),
             lambda _result: request_refresh_queue_from_bridge(),
         )
-
-    def remove_selected_item() -> None:
-        """What: Remove the currently selected queue item by its stable ID.
-
-        Why included: The selected-item action should use the same persistence path as row removal.
-        Where used: Remove Selected control.
-        Returns: None; no-ops when there is no selected item.
-        """
-        queue_item = get_selected_queue_item()
-        if queue_item is None:
-            return
-        item_id = str(queue_item.get("id") or "")
-        if not item_id:
-            return
-        remove_queue_item_by_id(item_id)
 
     def clear_queue_items() -> None:
         """What: Clear all persisted queue items through a background mutation.
@@ -1809,6 +1864,21 @@ def build_display_tab(tab_frame: tk.Frame, context: dict[str, object]) -> None:
             tab_inputs.append(verses_scroll_canvas)
             apply_layout_style([column_frame, verses_wrapper, verses_scroll_canvas, verses_scrollbar, verses_items_container], label_widgets=[title])
         else:
+            column_frame.rowconfigure(1, weight=1)
+            sub_display_frame = tk.Frame(column_frame, bd=1, relief="solid", bg="black")
+            sub_display_frame.columnconfigure(0, weight=1)
+            sub_display_frame.grid_propagate(False)
+            sub_display_title = tk.Label(sub_display_frame, text="", anchor="center", bg="black", fg="white")
+            sub_display_title.grid(row=0, column=0, sticky="ew")
+            sub_display_image = tk.Label(sub_display_frame, bg="black", bd=0)
+            sub_display_image.grid(row=1, column=0, sticky="nsew")
+            sub_display_next = tk.Label(sub_display_frame, text="", anchor="center", bg="black", fg="#dddddd")
+            sub_display_next.grid(row=2, column=0, sticky="ew")
+            sub_display_frame.rowconfigure(1, weight=1)
+            sub_display_frame.grid_remove()
+            sub_display_enabled_var = getattr(mirror_controller, "enabled_var", None)
+            if sub_display_enabled_var is not None:
+                sub_display_enabled_var.trace_add("write", lambda *_args: refresh_sub_display_panel())
             tab_widgets.append(column_frame)
             apply_layout_style([column_frame])
 
